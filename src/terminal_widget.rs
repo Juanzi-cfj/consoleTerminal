@@ -25,6 +25,8 @@ pub struct TerminalCanvasOutput {
     pub copy_text: Option<String>,
     pub request_paste: bool,
     pub request_clear: bool,
+    pub request_toggle_record: bool,
+    pub request_save_log: bool,
     pub request_split: Option<SplitDirection>,
     pub request_close: bool,
     pub request_single_pane: bool,
@@ -37,6 +39,7 @@ pub fn show_terminal_canvas(
     terminal: &mut VtTerminal,
     is_focused: bool,
     is_connected: bool,
+    is_recording: bool,
     can_close: bool,
     font_size: f32,
     line_ending: LineEnding,
@@ -162,6 +165,20 @@ pub fn show_terminal_canvas(
         ui.separator();
         if ui.button("Clear Terminal").clicked() {
             output.request_clear = true;
+            ui.close_menu();
+        }
+        ui.separator();
+        let rec_label = if is_recording {
+            "Stop Live Log"
+        } else {
+            "Start Live Log..."
+        };
+        if ui.button(rec_label).clicked() {
+            output.request_toggle_record = true;
+            ui.close_menu();
+        }
+        if ui.button("Save Existing Log...").clicked() {
+            output.request_save_log = true;
             ui.close_menu();
         }
         ui.separator();

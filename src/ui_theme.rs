@@ -138,6 +138,8 @@ pub enum IconKind {
     Refresh,
     Settings,
     Clear,
+    RecordLog,
+    SaveLog,
     Help,
 }
 
@@ -244,6 +246,53 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
                 stroke,
             );
         }
+        IconKind::RecordLog => {
+            painter.circle_stroke(c, r * 0.9, stroke);
+            painter.circle_filled(c, r * 0.44, color);
+        }
+        IconKind::SaveLog => {
+            // Downward arrow into bottom tray
+            let top_y = c.y - r * 0.85;
+            let tip_y = c.y + r * 0.25;
+            painter.line_segment([Pos2::new(c.x, top_y), Pos2::new(c.x, tip_y)], stroke);
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - r * 0.45, tip_y - r * 0.42),
+                    Pos2::new(c.x, tip_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + r * 0.45, tip_y - r * 0.42),
+                    Pos2::new(c.x, tip_y),
+                ],
+                stroke,
+            );
+            let tray_y = c.y + r * 0.78;
+            let tray_w = r * 0.88;
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - tray_w, tray_y - r * 0.32),
+                    Pos2::new(c.x - tray_w, tray_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x - tray_w, tray_y),
+                    Pos2::new(c.x + tray_w, tray_y),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(c.x + tray_w, tray_y),
+                    Pos2::new(c.x + tray_w, tray_y - r * 0.32),
+                ],
+                stroke,
+            );
+        }
         IconKind::Help => {
             painter.circle_stroke(c, r * 0.92, stroke);
             let galley = painter.layout_no_wrap(
@@ -276,6 +325,53 @@ pub fn icon_button(
                 TEXT_PRIMARY,
             )
         }
+    } else if response.is_pointer_button_down_on() {
+        (ACCENT_BLUE_SOFT, ACCENT_BLUE, ACCENT_BLUE)
+    } else {
+        (Color32::TRANSPARENT, Color32::TRANSPARENT, TEXT_SECONDARY)
+    };
+
+    let painter = ui.painter();
+    if fill != Color32::TRANSPARENT {
+        painter.rect_filled(rect, CornerRadius::same(5), fill);
+        painter.rect_stroke(
+            rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, stroke_col),
+            StrokeKind::Inside,
+        );
+    }
+    paint_icon(painter, rect.shrink(4.5), icon, icon_col);
+
+    response.on_hover_text(tooltip)
+}
+
+/// Square icon button with a distinct active/recording visual state.
+pub fn toggle_icon_button(
+    ui: &mut egui::Ui,
+    icon: IconKind,
+    tooltip: &str,
+    active: bool,
+    active_fg: Color32,
+    active_bg: Color32,
+    active_border: Color32,
+) -> Response {
+    let size = Vec2::splat(24.0);
+    let (rect, response) = ui.allocate_exact_size(size, Sense::click());
+
+    let (fill, stroke_col, icon_col) = if active {
+        let fill = if response.hovered() {
+            active_border.linear_multiply(0.55)
+        } else {
+            active_bg
+        };
+        (fill, active_border, active_fg)
+    } else if response.hovered() {
+        (
+            Color32::from_rgb(226, 232, 240),
+            Color32::from_rgb(203, 213, 225),
+            TEXT_PRIMARY,
+        )
     } else if response.is_pointer_button_down_on() {
         (ACCENT_BLUE_SOFT, ACCENT_BLUE, ACCENT_BLUE)
     } else {
@@ -507,4 +603,31 @@ pub fn pill_badge(ui: &mut egui::Ui, text: &str, bg: Color32, fg: Color32) {
     let painter = ui.painter();
     painter.rect_filled(rect, CornerRadius::same(11), bg);
     paint_centered_galley(painter, rect, galley, fg);
+}
+
+/// Clickable optically centered rounded badge pill (e.g. active REC indicator).
+pub fn clickable_pill_badge(
+    ui: &mut egui::Ui,
+    text: &str,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+    tooltip: &str,
+) -> Response {
+    let font_id = FontId::proportional(11.0);
+    let galley = ui.painter().layout_no_wrap(text.to_owned(), font_id, fg);
+    let width = (galley.size().x + 14.0).ceil();
+    let height = 20.0;
+    let (rect, response) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(10), bg);
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        Stroke::new(1.0, border),
+        StrokeKind::Inside,
+    );
+    paint_centered_galley(painter, rect, galley, fg);
+    response.on_hover_text(tooltip)
 }

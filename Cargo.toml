@@ -10,6 +10,7 @@ serialport = { version = "4.7", default-features = false }
 vt100 = "0.15"
 unicode-width = "0.1"
 arboard = "3.4"
+rfd = { version = "0.15", default-features = false, features = ["gtk3"] }
 
 [profile.release]
 opt-level = 3

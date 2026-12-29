@@ -6,6 +6,7 @@ use eframe::egui::{
     Modifiers, PopupCloseBehavior, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 
+use crate::log_manager::{export_terminal_log, pick_save_log_path, LogRecorder};
 use crate::serial_session::{
     list_serial_ports, AvailablePort, ConnectionState, DataBitsChoice, FlowControlChoice,
     LineEnding, ParityChoice, SerialConfig, SerialEvent, SerialHandle, StopBitsChoice,
@@ -15,9 +16,9 @@ use crate::split_tree::{split_rect, NavDirection, PaneId, SplitDirection, SplitN
 use crate::terminal::{encode_paste, VtTerminal, SCROLLBACK_PRESETS};
 use crate::terminal_widget::show_terminal_canvas;
 use crate::ui_theme::{
-    centered_action_button, font_size_stepper, icon_button, paint_icon, pill_badge,
-    toolbar_icon_button, IconKind, ACCENT_AMBER, ACCENT_AMBER_SOFT, ACCENT_BLUE,
-    ACCENT_BLUE_HOVER, ACCENT_BLUE_SOFT, ACCENT_GREEN, ACCENT_GREEN_SOFT, ACCENT_RED,
+    centered_action_button, clickable_pill_badge, font_size_stepper, icon_button, paint_icon,
+    pill_badge, toggle_icon_button, toolbar_icon_button, IconKind, ACCENT_AMBER, ACCENT_AMBER_SOFT,
+    ACCENT_BLUE, ACCENT_BLUE_HOVER, ACCENT_BLUE_SOFT, ACCENT_GREEN, ACCENT_GREEN_SOFT, ACCENT_RED,
     ACCENT_RED_SOFT, APP_CANVAS_BG, DIVIDER_PILL_HOVER, DIVIDER_PILL_IDLE, PANE_BORDER_FOCUSED,
     PANE_BORDER_UNFOCUSED, PANE_CARD_BG, PANE_HEADER_BG, PANE_HEADER_DIVIDER,
     PANE_HEADER_FOCUSED_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, TOOLBAR_BG, TOOLBAR_BORDER,
@@ -34,6 +35,7 @@ struct TerminalPane {
     state: ConnectionState,
     serial: Option<SerialHandle>,
     terminal: VtTerminal,
+    recorder: Option<LogRecorder>,
 }
 
 impl TerminalPane {
@@ -50,6 +52,55 @@ impl TerminalPane {
             state: ConnectionState::Disconnected,
             serial: None,
             terminal: VtTerminal::new(24, 80),
+            recorder: None,
+        }
+    }
+
+    fn is_recording(&self) -> bool {
+        self.recorder.is_some()
+    }
+
+    fn toggle_recording(&mut self) {
+        if let Some(mut rec) = self.recorder.take() {
+            let _ = rec.flush();
+            let path = rec.path().display().to_string();
+            let size = format_bytes(rec.bytes_written());
+            self.terminal
+                .push_system_notice(&format!("Stopped live log: {path} ({size})"));
+            return;
+        }
+
+        if let Some(path) = pick_save_log_path(&self.config.port_name, "live") {
+            match LogRecorder::start(path.clone()) {
+                Ok(rec) => {
+                    self.terminal.push_system_notice(&format!(
+                        "Recording live log to {}",
+                        path.display()
+                    ));
+                    self.recorder = Some(rec);
+                }
+                Err(err) => {
+                    self.terminal
+                        .push_system_notice(&format!("Failed to start live log: {err}"));
+                }
+            }
+        }
+    }
+
+    fn save_existing_log(&mut self) {
+        if let Some(path) = pick_save_log_path(&self.config.port_name, "export") {
+            match export_terminal_log(&self.terminal, &path) {
+                Ok(lines) => {
+                    self.terminal.push_system_notice(&format!(
+                        "Saved {lines} lines to {}",
+                        path.display()
+                    ));
+                }
+                Err(err) => {
+                    self.terminal
+                        .push_system_notice(&format!("Failed to save log: {err}"));
+                }
+            }
         }
     }
 
@@ -109,6 +160,13 @@ impl TerminalPane {
         }
         if !local_echo_bytes.is_empty() {
             self.terminal.process_local_echo(&local_echo_bytes);
+            if let Some(rec) = &mut self.recorder {
+                if let Err(err) = rec.write_raw(&local_echo_bytes) {
+                    self.recorder = None;
+                    self.terminal
+                        .push_system_notice(&format!("Live log write error: {err}"));
+                }
+            }
         }
     }
 
@@ -123,6 +181,13 @@ impl TerminalPane {
             match event {
                 SerialEvent::Data(bytes) => {
                     self.terminal.process_rx(&bytes);
+                    if let Some(rec) = &mut self.recorder {
+                        if let Err(err) = rec.write_raw(&bytes) {
+                            self.recorder = None;
+                            self.terminal
+                                .push_system_notice(&format!("Live log write error: {err}"));
+                        }
+                    }
                 }
                 SerialEvent::StateChanged(new_state) => {
                     let prev = std::mem::replace(&mut self.state, new_state.clone());
@@ -174,6 +239,8 @@ enum PendingAction {
     Connect(PaneId),
     Disconnect(PaneId),
     Clear(PaneId),
+    ToggleRecord(PaneId),
+    SaveLog(PaneId),
     Paste(PaneId),
     Copy(String),
 }
@@ -334,6 +401,10 @@ impl SerialConsoleApp {
                 actions.push(PendingAction::Clear(focused));
             }
 
+            if is_save_log_shortcut(input) {
+                actions.push(PendingAction::SaveLog(focused));
+            }
+
             let cmd_mod = primary_cmd_modifier();
             if input.consume_key(cmd_mod, Key::Equals) || input.consume_key(cmd_mod, Key::Plus) {
                 self.font_size = (self.font_size + 1.0).clamp(9.0, 28.0);
@@ -421,6 +492,16 @@ impl SerialConsoleApp {
                 PendingAction::Clear(target) => {
                     if let Some(pane) = self.panes.get_mut(&target) {
                         pane.terminal.clear();
+                    }
+                }
+                PendingAction::ToggleRecord(target) => {
+                    if let Some(pane) = self.panes.get_mut(&target) {
+                        pane.toggle_recording();
+                    }
+                }
+                PendingAction::SaveLog(target) => {
+                    if let Some(pane) = self.panes.get_mut(&target) {
+                        pane.save_existing_log();
                     }
                 }
                 PendingAction::Copy(text) => {
@@ -826,10 +907,10 @@ fn render_pane(
         Stroke::new(1.0, PANE_HEADER_DIVIDER),
     );
 
-    // Reserve dedicated right strip so close & split icon buttons NEVER clip even in narrow splits
-    let right_btn_count: f32 = if can_close { 4.0 } else { 3.0 };
+    // Reserve dedicated right strip so log, clear, split, and close icon buttons NEVER clip
+    let right_btn_count: f32 = if can_close { 6.0 } else { 5.0 };
     let right_strip_width =
-        (right_btn_count * 26.0 + 10.0).min((header_rect.width() * 0.45).max(32.0));
+        (right_btn_count * 26.0 + 10.0).min((header_rect.width() * 0.52).max(56.0));
     let right_rect = Rect::from_min_max(
         Pos2::new(
             (header_rect.max.x - right_strip_width - 6.0).max(header_rect.min.x),
@@ -845,7 +926,7 @@ fn render_pane(
         ),
     );
 
-    // Render right-aligned pane action icons first (Clear, Split Right, Split Down, Close)
+    // Render right-aligned pane action icons first (Record, Save Log, Clear, Split H, Split V, Close)
     let mut right_ui = ui.new_child(
         egui::UiBuilder::new()
             .max_rect(right_rect)
@@ -872,6 +953,38 @@ fn render_pane(
     }
     if icon_button(&mut right_ui, IconKind::Clear, "Clear Terminal", false).clicked() {
         actions.push(PendingAction::Clear(pane.id));
+    }
+    if icon_button(
+        &mut right_ui,
+        IconKind::SaveLog,
+        save_log_hint(),
+        false,
+    )
+    .clicked()
+    {
+        actions.push(PendingAction::SaveLog(pane.id));
+    }
+    let rec_tooltip = if let Some(rec) = &pane.recorder {
+        format!(
+            "Stop Live Log\n{} ({})",
+            rec.path().display(),
+            format_bytes(rec.bytes_written())
+        )
+    } else {
+        "Start Live Log Recording...".to_string()
+    };
+    if toggle_icon_button(
+        &mut right_ui,
+        IconKind::RecordLog,
+        &rec_tooltip,
+        pane.is_recording(),
+        ACCENT_RED,
+        ACCENT_RED_SOFT,
+        Color32::from_rgb(252, 165, 165),
+    )
+    .clicked()
+    {
+        actions.push(PendingAction::ToggleRecord(pane.id));
     }
 
     // Render left-aligned serial connection controls
@@ -1204,6 +1317,59 @@ fn render_pane(
                 .size(11.0)
                 .color(TEXT_MUTED),
             );
+            if let Some(rec) = &pane.recorder {
+                let file_name = rec
+                    .path()
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| rec.path().display().to_string());
+                ui.label(
+                    RichText::new(format!(
+                        "Recording: {file_name} ({})",
+                        format_bytes(rec.bytes_written())
+                    ))
+                    .size(11.0)
+                    .color(ACCENT_RED),
+                );
+            }
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                let (rec_label, rec_bg, rec_hover, rec_border, rec_fg) = if pane.is_recording() {
+                    (
+                        "Stop Live Log",
+                        ACCENT_RED_SOFT,
+                        Color32::from_rgb(254, 202, 202),
+                        Some(Color32::from_rgb(252, 165, 165)),
+                        ACCENT_RED,
+                    )
+                } else {
+                    (
+                        "Start Live Log...",
+                        Color32::WHITE,
+                        Color32::from_rgb(241, 245, 249),
+                        Some(PANE_BORDER_UNFOCUSED),
+                        TEXT_PRIMARY,
+                    )
+                };
+                if centered_action_button(ui, rec_label, rec_bg, rec_hover, rec_border, rec_fg, 108.0)
+                    .clicked()
+                {
+                    actions.push(PendingAction::ToggleRecord(pane.id));
+                }
+                if centered_action_button(
+                    ui,
+                    "Save Log...",
+                    Color32::WHITE,
+                    Color32::from_rgb(241, 245, 249),
+                    Some(PANE_BORDER_UNFOCUSED),
+                    TEXT_PRIMARY,
+                    90.0,
+                )
+                .clicked()
+                {
+                    actions.push(PendingAction::SaveLog(pane.id));
+                }
+            });
 
             ui.add_space(4.0);
             ui.separator();
@@ -1241,6 +1407,26 @@ fn render_pane(
         actions.push(PendingAction::Connect(pane.id));
     }
 
+    if let Some(rec) = &pane.recorder {
+        let tip = format!(
+            "Live logging to {} ({})\nClick to stop",
+            rec.path().display(),
+            format_bytes(rec.bytes_written())
+        );
+        if clickable_pill_badge(
+            &mut header_ui,
+            "REC",
+            ACCENT_RED_SOFT,
+            Color32::from_rgb(252, 165, 165),
+            ACCENT_RED,
+            &tip,
+        )
+        .clicked()
+        {
+            actions.push(PendingAction::ToggleRecord(pane.id));
+        }
+    }
+
     if pane.config.local_echo {
         pill_badge(&mut header_ui, "ECHO", ACCENT_BLUE_SOFT, ACCENT_BLUE);
     }
@@ -1248,6 +1434,7 @@ fn render_pane(
     // Terminal canvas
     if canvas_rect.height() > 4.0 && canvas_rect.width() > 4.0 {
         let is_connected = pane.is_connected();
+        let is_recording = pane.is_recording();
         let line_ending = pane.config.line_ending;
         let local_echo = pane.config.local_echo;
         let mut canvas_ui = ui.new_child(egui::UiBuilder::new().max_rect(canvas_rect));
@@ -1257,6 +1444,7 @@ fn render_pane(
             &mut pane.terminal,
             is_focused,
             is_connected,
+            is_recording,
             can_close,
             font_size,
             line_ending,
@@ -1277,6 +1465,12 @@ fn render_pane(
         }
         if out.request_clear {
             actions.push(PendingAction::Clear(pane.id));
+        }
+        if out.request_toggle_record {
+            actions.push(PendingAction::ToggleRecord(pane.id));
+        }
+        if out.request_save_log {
+            actions.push(PendingAction::SaveLog(pane.id));
         }
         if let Some(dir) = out.request_split {
             actions.push(PendingAction::Split {
@@ -1409,6 +1603,32 @@ fn is_clear_pane_shortcut(input: &mut egui::InputState) -> bool {
     }
 }
 
+fn is_save_log_shortcut(input: &mut egui::InputState) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        input.consume_key(Modifiers::MAC_CMD, Key::S)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        input.consume_key(
+            Modifiers {
+                ctrl: true,
+                shift: true,
+                ..Default::default()
+            },
+            Key::S,
+        )
+    }
+}
+
+fn save_log_hint() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Save Existing Log... (Cmd+S)"
+    } else {
+        "Save Existing Log... (Ctrl+Shift+S)"
+    }
+}
+
 fn split_h_hint() -> &'static str {
     if cfg!(target_os = "macos") {
         "Split Right (Cmd+D)"
@@ -1440,21 +1660,23 @@ fn shortcuts_help_text() -> &'static str {
          • Cmd+Shift+D : Split Down\n\
          • Cmd+W : Close Active Pane\n\
          • Cmd+K : Clear Terminal\n\
+         • Cmd+S : Save Existing Log\n\
          • Cmd+Option+Arrows : Move Focus Between Panes\n\
          • Cmd+C / Cmd+V : Copy / Paste\n\
          • Ctrl+C : Send Interrupt (SIGINT)\n\
          • Cmd+= / Cmd+- / Cmd+0 : Zoom Font Size\n\
-         • Wheel / Shift+PgUp/PgDn : Scroll History"
+         • Wheel / Shift+PgUp/PgDn / Home/End : Scroll History"
     } else {
         "Shortcuts (Windows / Linux):\n\
          • Ctrl+Shift+D : Split Right\n\
          • Ctrl+Shift+E : Split Down\n\
          • Ctrl+Shift+W : Close Active Pane\n\
          • Ctrl+Shift+K : Clear Terminal\n\
+         • Ctrl+Shift+S : Save Existing Log\n\
          • Ctrl+Alt+Arrows : Move Focus Between Panes\n\
          • Ctrl+Shift+C / V : Copy / Paste\n\
          • Ctrl+C : Copy Selection, or Send SIGINT\n\
          • Ctrl+= / Ctrl+- / Ctrl+0 : Zoom Font Size\n\
-         • Wheel / Shift+PgUp/PgDn : Scroll History"
+         • Wheel / Shift+PgUp/PgDn / Home/End : Scroll History"
     }
 }

@@ -212,6 +212,47 @@ impl VtTerminal {
         self.scrollback_limit
     }
 
+    pub fn iter_history_text(&self) -> impl Iterator<Item = &str> {
+        self.history.iter().map(|line| line.text.trim_end_matches(' '))
+    }
+
+    pub fn collect_live_text_lines(&self) -> Vec<String> {
+        let screen = self.parser.screen();
+        let (rows, cols) = screen.size();
+        let mut lines = Vec::with_capacity(rows as usize);
+        let mut last_non_empty: Option<usize> = None;
+
+        for r in 0..rows {
+            let mut line = String::new();
+            for c in 0..cols {
+                if let Some(cell) = screen.cell(r, c) {
+                    if cell.is_wide_continuation() {
+                        continue;
+                    }
+                    let text = cell.contents();
+                    if text.is_empty() {
+                        line.push(' ');
+                    } else {
+                        line.push_str(&text);
+                    }
+                }
+            }
+            let trimmed = line.trim_end_matches(' ').to_string();
+            if !trimmed.is_empty() {
+                last_non_empty = Some(r as usize);
+            }
+            lines.push(trimmed);
+        }
+
+        match last_non_empty {
+            Some(last) => {
+                lines.truncate(last + 1);
+                lines
+            }
+            None => Vec::new(),
+        }
+    }
+
     pub fn set_scrollback_limit(&mut self, limit: usize) {
         self.scrollback_limit = limit;
         while self.history.len() > self.scrollback_limit {

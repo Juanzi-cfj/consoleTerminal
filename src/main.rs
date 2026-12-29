@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod log_manager;
 mod serial_session;
 mod split_tree;
 mod terminal;
