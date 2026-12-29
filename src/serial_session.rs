@@ -492,7 +492,7 @@ fn run_connected_session(
 
         thread::scope(|scope| {
             let reader_handle = scope.spawn(|| -> Option<String> {
-                let mut buf = [0u8; 4096];
+                let mut buf = [0u8; 16384];
                 let mut fast_zero_reads: u32 = 0;
 
                 while conn_alive.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
@@ -561,7 +561,7 @@ fn run_connected_session(
     } else {
         // Fallback when OS/driver doesn't support port cloning: single-thread short-timeout loop.
         let _ = reader_port.set_timeout(Duration::from_millis(12));
-        let mut buf = [0u8; 4096];
+        let mut buf = [0u8; 16384];
         let mut fast_zero_reads: u32 = 0;
 
         while !stop_flag.load(Ordering::Relaxed) {

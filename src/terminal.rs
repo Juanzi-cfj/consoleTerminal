@@ -1,11 +1,26 @@
+use std::collections::VecDeque;
+
 use eframe::egui::{Color32, Key, Modifiers};
+use unicode_width::UnicodeWidthChar;
 
 use crate::serial_session::LineEnding;
 pub use crate::ui_theme::{
     TERM_BG, TERM_CURSOR_BG, TERM_CURSOR_FG, TERM_FG, TERM_SELECTION_BG, TERM_SELECTION_FG,
 };
 
-pub const DEFAULT_SCROLLBACK_LINES: usize = 5000;
+/// Default deep scrollback capacity (MobaXterm-class 100,000 lines, ~12 MB when full).
+pub const DEFAULT_SCROLLBACK_LINES: usize = 100_000;
+
+/// Small staging scrollback inside `vt100::Parser` before rows are compacted into `CompactLine`.
+const VT_STAGING_SCROLLBACK: usize = 512;
+
+pub const SCROLLBACK_PRESETS: &[(usize, &str)] = &[
+    (10_000, "10,000 lines"),
+    (50_000, "50,000 lines"),
+    (100_000, "100,000 lines"),
+    (200_000, "200,000 lines"),
+    (500_000, "500,000 lines"),
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct CellPos {
@@ -35,8 +50,111 @@ impl TerminalSelection {
     }
 }
 
+/// Compact run-length-encoded style span inside a `CompactLine`.
+#[derive(Debug, Clone)]
+pub struct StyledSpan {
+    pub byte_start: u32,
+    pub byte_end: u32,
+    pub col_start: u16,
+    pub col_len: u16,
+    pub fg: Color32,
+    pub bg: Color32,
+    pub underline: bool,
+    pub is_wide: bool,
+}
+
+/// Memory-efficient archived scrollback line (~120 bytes avg vs ~4,800 bytes for a raw `vt100::Row`).
+#[derive(Debug, Clone)]
+pub struct CompactLine {
+    pub text: Box<str>,
+    pub spans: Box<[StyledSpan]>,
+}
+
+impl CompactLine {
+    /// Extracts plain text for columns `[col_start..=col_end]`, trimmed of trailing spaces.
+    pub fn slice_text(&self, col_start: u16, col_end: u16) -> String {
+        if self.spans.is_empty() || col_start > col_end {
+            return String::new();
+        }
+        let mut out = String::new();
+        let mut cursor_col = col_start;
+
+        for span in self.spans.iter() {
+            let span_end_col = span.col_start.saturating_add(span.col_len);
+            if span_end_col <= col_start {
+                continue;
+            }
+            if span.col_start > col_end {
+                break;
+            }
+
+            if span.col_start > cursor_col {
+                let gap = (span.col_start.min(col_end + 1) - cursor_col) as usize;
+                for _ in 0..gap {
+                    out.push(' ');
+                }
+                cursor_col = span.col_start;
+            }
+
+            let slice = &self.text[span.byte_start as usize..span.byte_end as usize];
+            let mut c = span.col_start;
+            for ch in slice.chars() {
+                let w = if span.is_wide {
+                    2
+                } else {
+                    UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u16
+                };
+                if c >= col_start && c <= col_end {
+                    out.push(ch);
+                    cursor_col = c.saturating_add(w);
+                }
+                c = c.saturating_add(w);
+                if c > col_end {
+                    break;
+                }
+            }
+        }
+        out.trim_end_matches(' ').to_string()
+    }
+
+    /// Returns the character at display column `target_col` if present.
+    pub fn char_at_col(&self, target_col: u16) -> Option<char> {
+        for span in self.spans.iter() {
+            let span_end_col = span.col_start.saturating_add(span.col_len);
+            if target_col < span.col_start {
+                return None;
+            }
+            if target_col >= span_end_col {
+                continue;
+            }
+            let slice = &self.text[span.byte_start as usize..span.byte_end as usize];
+            let mut c = span.col_start;
+            for ch in slice.chars() {
+                let w = if span.is_wide {
+                    2
+                } else {
+                    UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u16
+                };
+                if target_col >= c && target_col < c.saturating_add(w) {
+                    return Some(ch);
+                }
+                c = c.saturating_add(w);
+            }
+        }
+        None
+    }
+}
+
+/// A visible row in the terminal viewport: either an archived `CompactLine` or a live `vt100` row.
+pub enum VisibleRow<'a> {
+    History(&'a CompactLine),
+    Live(u16),
+}
+
 pub struct VtTerminal {
     parser: vt100::Parser,
+    vt_has_scrollback: bool,
+    history: VecDeque<CompactLine>,
     rows: u16,
     cols: u16,
     scrollback_offset: usize,
@@ -49,14 +167,20 @@ pub struct VtTerminal {
 
 impl VtTerminal {
     pub fn new(rows: u16, cols: u16) -> Self {
+        Self::with_scrollback_limit(rows, cols, DEFAULT_SCROLLBACK_LINES)
+    }
+
+    pub fn with_scrollback_limit(rows: u16, cols: u16, scrollback_limit: usize) -> Self {
         let rows = rows.max(2);
         let cols = cols.max(10);
         Self {
-            parser: vt100::Parser::new(rows, cols, DEFAULT_SCROLLBACK_LINES),
+            parser: vt100::Parser::new(rows, cols, VT_STAGING_SCROLLBACK),
+            vt_has_scrollback: false,
+            history: VecDeque::new(),
             rows,
             cols,
             scrollback_offset: 0,
-            scrollback_limit: DEFAULT_SCROLLBACK_LINES,
+            scrollback_limit,
             selection: None,
             rx_bytes: 0,
             tx_bytes: 0,
@@ -76,19 +200,49 @@ impl VtTerminal {
         self.scrollback_offset
     }
 
+    pub fn history_len(&self) -> usize {
+        if self.parser.screen().alternate_screen() {
+            0
+        } else {
+            self.history.len()
+        }
+    }
+
+    pub fn scrollback_limit(&self) -> usize {
+        self.scrollback_limit
+    }
+
+    pub fn set_scrollback_limit(&mut self, limit: usize) {
+        self.scrollback_limit = limit;
+        while self.history.len() > self.scrollback_limit {
+            self.history.pop_front();
+        }
+        self.scrollback_offset = self.scrollback_offset.min(self.history.len());
+    }
+
+    /// Maps a visible screen row `0..self.rows` to either an archived `CompactLine` or a live `vt100` row.
+    pub fn visible_row(&self, visual_row: u16) -> VisibleRow<'_> {
+        if self.parser.screen().alternate_screen() || self.scrollback_offset == 0 {
+            return VisibleRow::Live(visual_row);
+        }
+        let hist_len = self.history.len();
+        let offset = self.scrollback_offset.min(hist_len);
+        let top_virtual = hist_len - offset;
+        let v_idx = top_virtual + visual_row as usize;
+        if v_idx < hist_len {
+            VisibleRow::History(&self.history[v_idx])
+        } else {
+            VisibleRow::Live((v_idx - hist_len) as u16)
+        }
+    }
+
     pub fn process_rx(&mut self, bytes: &[u8]) {
         if bytes.is_empty() {
             return;
         }
         self.has_content = true;
         self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
-        self.parser.process(bytes);
-        if self.scrollback_offset == 0 {
-            self.parser.set_scrollback(0);
-        } else {
-            self.parser.set_scrollback(self.scrollback_offset);
-            self.scrollback_offset = self.parser.screen().scrollback();
-        }
+        self.feed_and_harvest(bytes);
     }
 
     /// Feeds local echo bytes directly into the local VT100 state without inflating rx_bytes.
@@ -97,7 +251,7 @@ impl VtTerminal {
             return;
         }
         self.has_content = true;
-        self.parser.process(bytes);
+        self.feed_and_harvest(bytes);
         self.scroll_to_bottom();
     }
 
@@ -105,9 +259,88 @@ impl VtTerminal {
     pub fn push_system_notice(&mut self, msg: &str) {
         self.has_content = true;
         let formatted = format!("\r\n\x1b[90m• {msg}\x1b[0m\r\n");
-        self.parser.process(formatted.as_bytes());
-        if self.scrollback_offset == 0 {
+        self.feed_and_harvest(formatted.as_bytes());
+    }
+
+    /// Feeds bytes to `vt100` in bounded chunks and compacts every scrolled-off row into `self.history`.
+    fn feed_and_harvest(&mut self, mut remaining: &[u8]) {
+        while !remaining.is_empty() {
+            let split_at = find_harvest_chunk_end(remaining, self.rows, self.cols);
+            let chunk = &remaining[..split_at];
+            remaining = &remaining[split_at..];
+
+            let was_alt = self.parser.screen().alternate_screen();
+            let used_sentinel = if !was_alt && self.vt_has_scrollback {
+                self.parser.set_scrollback(1);
+                true
+            } else {
+                false
+            };
+
+            self.parser.process(chunk);
+
+            if self.parser.screen().alternate_screen() {
+                self.parser.set_scrollback(0);
+                continue;
+            }
+
+            let new_lines = if used_sentinel {
+                let after = self.parser.screen().scrollback();
+                if after == 0 {
+                    // Terminal was reset (RIS) or exited alternate screen; probe actual staging count.
+                    self.parser.set_scrollback(usize::MAX);
+                    let len = self.parser.screen().scrollback();
+                    self.vt_has_scrollback = len > 0;
+                    len
+                } else {
+                    after.saturating_sub(1)
+                }
+            } else {
+                self.parser.set_scrollback(usize::MAX);
+                let len = self.parser.screen().scrollback();
+                if len > 0 {
+                    self.vt_has_scrollback = true;
+                }
+                len
+            };
+
+            if new_lines > 0 && self.scrollback_limit > 0 {
+                self.harvest_newest_staging_rows(new_lines);
+            }
+
             self.parser.set_scrollback(0);
+        }
+    }
+
+    fn harvest_newest_staging_rows(&mut self, count: usize) {
+        // `vt100 0.15`'s `visible_rows()` requires `scrollback_offset <= self.rows` to avoid underflow.
+        // Chunking ensures `count <= self.rows` in normal operation; clamping guarantees panic safety
+        // even on explicit CSI scroll-up sequences like `\x1b[999S`.
+        let readable_target = count.min(self.rows as usize);
+        if readable_target == 0 {
+            return;
+        }
+        self.parser.set_scrollback(readable_target);
+        let actual_offset = self.parser.screen().scrollback();
+        let readable = readable_target.min(actual_offset);
+        for r in 0..readable {
+            let line = compact_screen_row(self.parser.screen(), r as u16, self.cols);
+            self.history.push_back(line);
+        }
+
+        let mut evicted = 0usize;
+        while self.history.len() > self.scrollback_limit {
+            self.history.pop_front();
+            evicted += 1;
+        }
+
+        // Keep viewport anchored on the same historical lines if the user is currently scrolled up.
+        if self.scrollback_offset > 0 {
+            self.scrollback_offset = self
+                .scrollback_offset
+                .saturating_add(readable)
+                .saturating_sub(evicted)
+                .min(self.history.len());
         }
     }
 
@@ -118,8 +351,8 @@ impl VtTerminal {
             self.rows = rows;
             self.cols = cols;
             self.parser.set_size(rows, cols);
-            self.parser.set_scrollback(self.scrollback_offset);
-            self.scrollback_offset = self.parser.screen().scrollback();
+            self.parser.set_scrollback(0);
+            self.scrollback_offset = self.scrollback_offset.min(self.history.len());
             self.selection = None;
         }
     }
@@ -128,73 +361,116 @@ impl VtTerminal {
         if self.parser.screen().alternate_screen() {
             return;
         }
+        let max_offset = self.history.len();
         let next = if delta_lines >= 0 {
             self.scrollback_offset
                 .saturating_add(delta_lines as usize)
-                .min(self.scrollback_limit)
+                .min(max_offset)
         } else {
             self.scrollback_offset
                 .saturating_sub(delta_lines.unsigned_abs())
         };
-        self.parser.set_scrollback(next);
-        self.scrollback_offset = self.parser.screen().scrollback();
-        self.selection = None;
+        if next != self.scrollback_offset {
+            self.scrollback_offset = next;
+            self.selection = None;
+        }
+    }
+
+    pub fn set_scrollback_offset(&mut self, offset: usize) {
+        if self.parser.screen().alternate_screen() {
+            return;
+        }
+        let clamped = offset.min(self.history.len());
+        if clamped != self.scrollback_offset {
+            self.scrollback_offset = clamped;
+            self.selection = None;
+        }
     }
 
     pub fn scroll_to_bottom(&mut self) {
         if self.scrollback_offset != 0 {
             self.scrollback_offset = 0;
-            self.parser.set_scrollback(0);
+            self.selection = None;
+        }
+    }
+
+    pub fn scroll_to_top(&mut self) {
+        if !self.parser.screen().alternate_screen() {
+            let max_offset = self.history.len();
+            if self.scrollback_offset != max_offset {
+                self.scrollback_offset = max_offset;
+                self.selection = None;
+            }
         }
     }
 
     pub fn clear(&mut self) {
-        self.parser = vt100::Parser::new(self.rows, self.cols, self.scrollback_limit);
+        self.parser = vt100::Parser::new(self.rows, self.cols, VT_STAGING_SCROLLBACK);
+        self.vt_has_scrollback = false;
+        self.history.clear();
+        self.history.shrink_to_fit();
         self.scrollback_offset = 0;
         self.selection = None;
         self.has_content = false;
     }
 
+    pub fn char_at(&self, visual_row: u16, col: u16) -> Option<char> {
+        match self.visible_row(visual_row) {
+            VisibleRow::History(line) => line.char_at_col(col),
+            VisibleRow::Live(live_r) => self
+                .parser
+                .screen()
+                .cell(live_r, col)
+                .and_then(|cell| cell.contents().chars().next()),
+        }
+    }
+
     pub fn selected_text(&self) -> Option<String> {
         let sel = self.selection?;
         let (start, end) = sel.normalized();
-        let screen = self.parser.screen();
-        let (rows, cols) = screen.size();
-        if rows == 0 || cols == 0 {
+        if self.rows == 0 || self.cols == 0 {
             return None;
         }
 
-        let start_row = start.row.min(rows - 1);
-        let end_row = end.row.min(rows - 1);
+        let start_row = start.row.min(self.rows - 1);
+        let end_row = end.row.min(self.rows - 1);
         let mut lines = Vec::with_capacity((end_row - start_row + 1) as usize);
 
         for r in start_row..=end_row {
             let c_start = if r == start_row {
-                start.col.min(cols - 1)
+                start.col.min(self.cols - 1)
             } else {
                 0
             };
             let c_end = if r == end_row {
-                end.col.min(cols - 1)
+                end.col.min(self.cols - 1)
             } else {
-                cols - 1
+                self.cols - 1
             };
 
-            let mut line = String::new();
-            for c in c_start..=c_end {
-                if let Some(cell) = screen.cell(r, c) {
-                    if cell.is_wide_continuation() {
-                        continue;
+            match self.visible_row(r) {
+                VisibleRow::History(hist_line) => {
+                    lines.push(hist_line.slice_text(c_start, c_end));
+                }
+                VisibleRow::Live(live_r) => {
+                    let screen = self.parser.screen();
+                    let mut line = String::new();
+                    for c in c_start..=c_end {
+                        if let Some(cell) = screen.cell(live_r, c) {
+                            if cell.is_wide_continuation() {
+                                continue;
+                            }
+                            let text = cell.contents();
+                            if text.is_empty() {
+                                line.push(' ');
+                            } else {
+                                line.push_str(&text);
+                            }
+                        }
                     }
-                    let text = cell.contents();
-                    if text.is_empty() {
-                        line.push(' ');
-                    } else {
-                        line.push_str(&text);
-                    }
+                    lines.push(line.trim_end_matches(' ').to_string());
                 }
             }
-            lines.push(line.trim_end_matches(' ').to_string());
         }
 
         let joined = lines.join("\n");
@@ -203,6 +479,212 @@ impl VtTerminal {
         } else {
             Some(joined)
         }
+    }
+}
+
+fn find_harvest_chunk_end(bytes: &[u8], rows: u16, cols: u16) -> usize {
+    // Keep worst-case scroll per chunk strictly <= `rows` so `vt100::Screen::cell` never underflows.
+    let max_lines = (rows as usize).saturating_sub(2).max(1);
+    let col_width = (cols as usize).max(10);
+    let mut lines_used = 0usize;
+    let mut col_bytes = 0usize;
+
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(b, b'\n' | b'\x0b' | b'\x0c') {
+            lines_used += 1;
+            col_bytes = 0;
+        } else {
+            col_bytes += 1;
+            if col_bytes >= col_width {
+                lines_used += 1;
+                col_bytes = 0;
+            }
+        }
+        if lines_used >= max_lines {
+            return idx + 1;
+        }
+    }
+    bytes.len()
+}
+
+/// Compacts a single `vt100` row into a trimmed, run-length-encoded `CompactLine`.
+fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16) -> CompactLine {
+    // Find last column that has visible content or a non-default background.
+    let mut last_used_col: Option<u16> = None;
+    for c in (0..cols).rev() {
+        let Some(cell) = screen.cell(row, c) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let bg = if cell.inverse() {
+            vt100_color_to_egui(cell.fgcolor(), TERM_FG, cell.bold())
+        } else {
+            vt100_color_to_egui(cell.bgcolor(), TERM_BG, false)
+        };
+        let has_glyph = cell.has_contents() && cell.contents() != " ";
+        if has_glyph || bg != TERM_BG || cell.underline() {
+            let end_c = if cell.is_wide() {
+                c.saturating_add(1)
+            } else {
+                c
+            };
+            last_used_col = Some(end_c);
+            break;
+        }
+    }
+
+    let Some(last_col) = last_used_col else {
+        return CompactLine {
+            text: Box::from(""),
+            spans: Box::from([]),
+        };
+    };
+
+    let mut text = String::with_capacity((last_col as usize + 1).min(256));
+    let mut spans: Vec<StyledSpan> = Vec::with_capacity(4);
+
+    let mut run_byte_start: u32 = 0;
+    let mut run_col_start: u16 = 0;
+    let mut run_col_len: u16 = 0;
+    let mut run_fg = TERM_FG;
+    let mut run_bg = TERM_BG;
+    let mut run_underline = false;
+    let mut in_run = false;
+
+    let flush = |text: &String,
+                 spans: &mut Vec<StyledSpan>,
+                 in_run: &mut bool,
+                 byte_start: u32,
+                 col_start: u16,
+                 col_len: u16,
+                 fg: Color32,
+                 bg: Color32,
+                 underline: bool| {
+        if *in_run && col_len > 0 {
+            spans.push(StyledSpan {
+                byte_start,
+                byte_end: text.len() as u32,
+                col_start,
+                col_len,
+                fg,
+                bg,
+                underline,
+                is_wide: false,
+            });
+            *in_run = false;
+        }
+    };
+
+    for c in 0..=last_col {
+        let Some(cell) = screen.cell(row, c) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+
+        let fg = if cell.inverse() {
+            vt100_color_to_egui(cell.bgcolor(), TERM_BG, false)
+        } else {
+            vt100_color_to_egui(cell.fgcolor(), TERM_FG, cell.bold())
+        };
+        let bg = if cell.inverse() {
+            vt100_color_to_egui(cell.fgcolor(), TERM_FG, cell.bold())
+        } else {
+            vt100_color_to_egui(cell.bgcolor(), TERM_BG, false)
+        };
+        let underline = cell.underline();
+        let contents = cell.contents();
+
+        if cell.is_wide() {
+            flush(
+                &text,
+                &mut spans,
+                &mut in_run,
+                run_byte_start,
+                run_col_start,
+                run_col_len,
+                run_fg,
+                run_bg,
+                run_underline,
+            );
+            let bs = text.len() as u32;
+            if contents.is_empty() {
+                text.push(' ');
+            } else {
+                text.push_str(&contents);
+            }
+            spans.push(StyledSpan {
+                byte_start: bs,
+                byte_end: text.len() as u32,
+                col_start: c,
+                col_len: 2,
+                fg,
+                bg,
+                underline,
+                is_wide: true,
+            });
+            continue;
+        }
+
+        let ch_str = if contents.is_empty() { " " } else { &contents };
+
+        if !in_run {
+            in_run = true;
+            run_byte_start = text.len() as u32;
+            run_col_start = c;
+            run_col_len = 1;
+            run_fg = fg;
+            run_bg = bg;
+            run_underline = underline;
+            text.push_str(ch_str);
+        } else if fg == run_fg
+            && bg == run_bg
+            && underline == run_underline
+            && run_col_start.saturating_add(run_col_len) == c
+        {
+            run_col_len = run_col_len.saturating_add(1);
+            text.push_str(ch_str);
+        } else {
+            flush(
+                &text,
+                &mut spans,
+                &mut in_run,
+                run_byte_start,
+                run_col_start,
+                run_col_len,
+                run_fg,
+                run_bg,
+                run_underline,
+            );
+            in_run = true;
+            run_byte_start = text.len() as u32;
+            run_col_start = c;
+            run_col_len = 1;
+            run_fg = fg;
+            run_bg = bg;
+            run_underline = underline;
+            text.push_str(ch_str);
+        }
+    }
+
+    flush(
+        &text,
+        &mut spans,
+        &mut in_run,
+        run_byte_start,
+        run_col_start,
+        run_col_len,
+        run_fg,
+        run_bg,
+        run_underline,
+    );
+
+    CompactLine {
+        text: text.into_boxed_str(),
+        spans: spans.into_boxed_slice(),
     }
 }
 
@@ -374,19 +856,19 @@ fn ansi_256_color_light(idx: u8) -> Color32 {
         (30, 41, 59),    // 0 Black (Slate 800)
         (205, 49, 49),   // 1 Red
         (21, 128, 61),   // 2 Green
-        (161, 98, 7),    // 3 Yellow / Ochre (readable on white)
+        (161, 98, 7),    // 3 Yellow / Ochre
         (29, 78, 216),   // 4 Blue
         (147, 51, 234),  // 5 Magenta
         (14, 116, 144),  // 6 Cyan
         (100, 116, 139), // 7 White / Muted Slate
-        (100, 116, 139), // 8 Bright Black (Dim Gray)
+        (100, 116, 139), // 8 Bright Black
         (220, 38, 38),   // 9 Bright Red
         (22, 163, 74),   // 10 Bright Green
         (180, 83, 9),    // 11 Bright Yellow / Amber
         (37, 99, 235),   // 12 Bright Blue
         (168, 85, 247),  // 13 Bright Magenta
         (8, 145, 178),   // 14 Bright Cyan
-        (15, 23, 42),    // 15 Bright White (Deep Ink on light bg)
+        (15, 23, 42),    // 15 Bright White
     ];
 
     match idx {
@@ -451,10 +933,7 @@ mod tests {
             anchor: CellPos { row: 0, col: 0 },
             head: CellPos { row: 1, col: 5 },
         });
-        assert_eq!(
-            term.selected_text().as_deref(),
-            Some("hello world\nsecond")
-        );
+        assert_eq!(term.selected_text().as_deref(), Some("hello world\nsecond"));
     }
 
     #[test]
@@ -478,14 +957,44 @@ mod tests {
     }
 
     #[test]
-    fn scrollback_is_bounded_and_scrollable() {
-        let mut term = VtTerminal::new(5, 20);
-        for i in 0..30 {
-            term.process_rx(format!("line-{i}\r\n").as_bytes());
+    fn deep_compact_scrollback_preserves_order_and_bounds() {
+        let mut term = VtTerminal::with_scrollback_limit(5, 40, 2000);
+        let mut payload = String::new();
+        for i in 0..2500 {
+            payload.push_str(&format!("log-line-{i:04}\r\n"));
         }
+        term.process_rx(payload.as_bytes());
+
+        // Should retain exactly 2000 archived lines in exact chronological order.
+        assert_eq!(term.history_len(), 2000);
         assert_eq!(term.scrollback_offset(), 0);
-        term.scroll_by(10);
-        assert_eq!(term.scrollback_offset(), 10);
+
+        // Scroll all the way to the top and verify the oldest retained line.
+        term.scroll_to_top();
+        assert_eq!(term.scrollback_offset(), 2000);
+        term.selection = Some(TerminalSelection {
+            anchor: CellPos { row: 0, col: 0 },
+            head: CellPos { row: 0, col: 39 },
+        });
+        // 2500 lines printed with trailing \r\n -> cursor sits on empty line 2500,
+        // live viewport shows 4 lines (2496..=2499) + empty line, so 2496 lines scrolled off,
+        // oldest retained among last 2000 is log-line-0496!
+        assert_eq!(term.selected_text().as_deref(), Some("log-line-0496"));
+
+        // Selecting across history + live boundary works cleanly.
+        term.set_scrollback_offset(2);
+        term.selection = Some(TerminalSelection {
+            anchor: CellPos { row: 0, col: 0 },
+            head: CellPos { row: 3, col: 39 },
+        });
+        assert_eq!(
+            term.selected_text().as_deref(),
+            Some("log-line-2494\nlog-line-2495\nlog-line-2496\nlog-line-2497")
+        );
+
+        // Dynamically lowering scrollback limit immediately frees old lines.
+        term.set_scrollback_limit(500);
+        assert_eq!(term.history_len(), 500);
         term.scroll_to_bottom();
         assert_eq!(term.scrollback_offset(), 0);
     }

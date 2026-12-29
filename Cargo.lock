@@ -2046,6 +2046,7 @@ dependencies = [
  "arboard",
  "eframe",
  "serialport",
+ "unicode-width",
  "vt100",
 ]
 

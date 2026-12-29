@@ -12,7 +12,7 @@ use crate::serial_session::{
     STANDARD_BAUD_RATES,
 };
 use crate::split_tree::{split_rect, NavDirection, PaneId, SplitDirection, SplitNode};
-use crate::terminal::{encode_paste, VtTerminal};
+use crate::terminal::{encode_paste, VtTerminal, SCROLLBACK_PRESETS};
 use crate::terminal_widget::show_terminal_canvas;
 use crate::ui_theme::{
     centered_action_button, font_size_stepper, icon_button, paint_icon, pill_badge,
@@ -260,6 +260,8 @@ impl SerialConsoleApp {
                 pane.config.auto_reconnect = src.config.auto_reconnect;
                 pane.config.local_echo = src.config.local_echo;
                 pane.config.line_ending = src.config.line_ending;
+                pane.terminal
+                    .set_scrollback_limit(src.terminal.scrollback_limit());
             }
             self.panes.insert(new_pane_id, pane);
             self.focused_pane = new_pane_id;
@@ -1170,7 +1172,38 @@ fn render_pane(
                             }
                         });
                     ui.end_row();
+
+                    ui.label(RichText::new("Scrollback").color(TEXT_SECONDARY));
+                    let current_limit = pane.terminal.scrollback_limit();
+                    let current_label = SCROLLBACK_PRESETS
+                        .iter()
+                        .find(|&&(v, _)| v == current_limit)
+                        .map(|&(_, l)| l.to_string())
+                        .unwrap_or_else(|| format!("{current_limit} lines"));
+                    egui::ComboBox::from_id_salt(("scrollback_limit", pane.id))
+                        .selected_text(current_label)
+                        .show_ui(ui, |ui| {
+                            for &(limit, label) in SCROLLBACK_PRESETS {
+                                if ui
+                                    .selectable_label(current_limit == limit, label)
+                                    .clicked()
+                                {
+                                    pane.terminal.set_scrollback_limit(limit);
+                                }
+                            }
+                        });
+                    ui.end_row();
                 });
+
+            ui.label(
+                RichText::new(format!(
+                    "Buffered: {} / {} lines",
+                    pane.terminal.history_len(),
+                    pane.terminal.scrollback_limit()
+                ))
+                .size(11.0)
+                .color(TEXT_MUTED),
+            );
 
             ui.add_space(4.0);
             ui.separator();
