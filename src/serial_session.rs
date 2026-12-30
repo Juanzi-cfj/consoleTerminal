@@ -263,6 +263,80 @@ pub fn list_serial_ports() -> Vec<AvailablePort> {
     result
 }
 
+/// Background serial port hot-plug scanner so OS device enumeration never blocks the UI thread.
+pub struct PortScanner {
+    ports_rx: mpsc::Receiver<Vec<AvailablePort>>,
+    trigger_tx: mpsc::Sender<()>,
+    stop_flag: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl PortScanner {
+    pub fn start(repaint_ctx: egui::Context, initial_ports: Vec<AvailablePort>) -> Self {
+        let (ports_tx, ports_rx) = mpsc::channel();
+        let (trigger_tx, trigger_rx) = mpsc::channel();
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_worker = Arc::clone(&stop_flag);
+
+        let worker = thread::Builder::new()
+            .name("serial-port-scanner".to_string())
+            .spawn(move || {
+                let mut last_ports = initial_ports;
+                while !stop_worker.load(Ordering::Relaxed) {
+                    let forced = match trigger_rx.recv_timeout(Duration::from_millis(2500)) {
+                        Ok(()) => true,
+                        Err(mpsc::RecvTimeoutError::Timeout) => false,
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    };
+                    if stop_worker.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Drain coalesced manual refresh triggers.
+                    while trigger_rx.try_recv().is_ok() {}
+
+                    let ports = list_serial_ports();
+                    if forced || ports != last_ports {
+                        last_ports = ports.clone();
+                        if ports_tx.send(ports).is_err() {
+                            break;
+                        }
+                        repaint_ctx.request_repaint();
+                    }
+                }
+            })
+            .ok();
+
+        Self {
+            ports_rx,
+            trigger_tx,
+            stop_flag,
+            worker,
+        }
+    }
+
+    pub fn request_refresh(&self) {
+        let _ = self.trigger_tx.send(());
+    }
+
+    pub fn poll_latest(&self) -> Option<Vec<AvailablePort>> {
+        let mut latest = None;
+        while let Ok(ports) = self.ports_rx.try_recv() {
+            latest = Some(ports);
+        }
+        latest
+    }
+}
+
+impl Drop for PortScanner {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::SeqCst);
+        let _ = self.trigger_tx.send(());
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConnectionState {
     Disconnected,
@@ -401,7 +475,14 @@ fn run_serial_worker(
             }
         }
 
-        match open_serial_port(&config, Duration::from_millis(50)) {
+        // Windows synchronous COM handles serialize WriteFile behind ReadFile; keep timeout short (4ms)
+        // so typing never stalls, while POSIX uses poll() which never blocks writes.
+        #[cfg(windows)]
+        let io_timeout = Duration::from_millis(4);
+        #[cfg(not(windows))]
+        let io_timeout = Duration::from_millis(40);
+
+        match open_serial_port(&config, io_timeout) {
             Ok(port) => {
                 attempts = 0;
                 notify_state(&event_tx, &repaint_ctx, ConnectionState::Connected);
@@ -532,12 +613,37 @@ fn run_connected_session(
                 None
             });
 
+            let mut tx_batch = Vec::with_capacity(256);
             while conn_alive.load(Ordering::Relaxed) && !stop_flag.load(Ordering::Relaxed) {
                 match cmd_rx.recv_timeout(Duration::from_millis(40)) {
                     Ok(SerialCommand::Write(data)) => {
-                        if let Err(err) = writer_port.write_all(&data).and_then(|()| writer_port.flush()) {
+                        tx_batch.clear();
+                        tx_batch.extend_from_slice(&data);
+                        // Coalesce any additional queued keystrokes/chunks into one unbuffered OS write.
+                        let mut disconnected = false;
+                        while let Ok(next_cmd) = cmd_rx.try_recv() {
+                            match next_cmd {
+                                SerialCommand::Write(more) => tx_batch.extend_from_slice(&more),
+                                SerialCommand::Disconnect => {
+                                    disconnected = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if !tx_batch.is_empty() {
+                            // NOTE: Do NOT call `writer_port.flush()` here — on POSIX it invokes
+                            // blocking `tcdrain()` and on Windows `FlushFileBuffers()`, stalling
+                            // every keystroke for 10-80ms on USB-UART adapters. `write_all` writes
+                            // directly to the unbuffered OS serial handle.
+                            if let Err(err) = writer_port.write_all(&tx_batch) {
+                                conn_alive.store(false, Ordering::SeqCst);
+                                disconnect_reason = Some(format!("Write error: {err}"));
+                                break;
+                            }
+                        }
+                        if disconnected {
+                            stop_flag.store(true, Ordering::SeqCst);
                             conn_alive.store(false, Ordering::SeqCst);
-                            disconnect_reason = Some(format!("Write error: {err}"));
                             break;
                         }
                     }
@@ -560,7 +666,7 @@ fn run_connected_session(
         disconnect_reason
     } else {
         // Fallback when OS/driver doesn't support port cloning: single-thread short-timeout loop.
-        let _ = reader_port.set_timeout(Duration::from_millis(12));
+        let _ = reader_port.set_timeout(Duration::from_millis(4));
         let mut buf = [0u8; 16384];
         let mut fast_zero_reads: u32 = 0;
 
@@ -568,7 +674,7 @@ fn run_connected_session(
             while let Ok(cmd) = cmd_rx.try_recv() {
                 match cmd {
                     SerialCommand::Write(data) => {
-                        if let Err(err) = reader_port.write_all(&data).and_then(|()| reader_port.flush()) {
+                        if let Err(err) = reader_port.write_all(&data) {
                             return Some(format!("Write error: {err}"));
                         }
                     }

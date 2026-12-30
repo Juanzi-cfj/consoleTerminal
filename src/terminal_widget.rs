@@ -1,6 +1,6 @@
 use eframe::egui::{
-    self, Align2, Color32, CornerRadius, CursorIcon, Event, FontId, Key, Pos2, Rect, Sense, Stroke,
-    StrokeKind, Vec2,
+    self, Align2, Color32, CornerRadius, CursorIcon, Event, EventFilter, FontId, Id, Key, Pos2,
+    Rect, Sense, Stroke, StrokeKind, Vec2,
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -8,14 +8,26 @@ use crate::serial_session::LineEnding;
 use crate::split_tree::SplitDirection;
 use crate::terminal::{
     encode_key_press, encode_paste, is_copy_shortcut, is_paste_shortcut, vt100_color_to_egui,
-    CellPos, CompactLine, TerminalSelection, VisibleRow, VtTerminal, TERM_BG, TERM_CURSOR_BG,
-    TERM_CURSOR_FG, TERM_FG, TERM_SELECTION_BG, TERM_SELECTION_FG,
+    CachedBgSpan, CachedTextRun, CachedVisualRow, CellPos, CompactLine, TerminalSelection,
+    VisibleRow, VtTerminal, TERM_BG, TERM_CURSOR_BG, TERM_CURSOR_FG, TERM_FG, TERM_SELECTION_BG,
+    TERM_SELECTION_FG,
 };
 use crate::ui_theme::{
     paint_centered_galley, ACCENT_BLUE, ACCENT_BLUE_SOFT, TEXT_MUTED, TEXT_SECONDARY,
 };
 
 const SCROLLBAR_WIDTH: f32 = 12.0;
+
+pub const TERMINAL_EVENT_FILTER: EventFilter = EventFilter {
+    tab: true,
+    horizontal_arrows: true,
+    vertical_arrows: true,
+    escape: true,
+};
+
+pub fn terminal_canvas_id(pane_id: u64) -> Id {
+    Id::new(("term_canvas", pane_id))
+}
 
 #[derive(Default)]
 pub struct TerminalCanvasOutput {
@@ -62,11 +74,8 @@ pub fn show_terminal_canvas(
         rect
     };
 
-    let response = ui.interact(
-        text_area_rect,
-        ui.id().with(("term_canvas", pane_id)),
-        Sense::click_and_drag(),
-    );
+    let canvas_id = terminal_canvas_id(pane_id);
+    let response = ui.interact(text_area_rect, canvas_id, Sense::click_and_drag());
 
     if response.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::Text);
@@ -203,9 +212,23 @@ pub fn show_terminal_canvas(
         }
     });
 
-    // Keyboard input handling when focused and no text field owns focus
-    let any_widget_focused = ui.ctx().wants_keyboard_input();
-    if is_focused && !any_widget_focused {
+    // Keyboard input handling when this pane is focused and no other text field / popup owns focus.
+    let other_input_active = ui.memory(|m| {
+        m.any_popup_open() || m.focused().is_some_and(|id| id != canvas_id)
+    });
+    if is_focused && !other_input_active {
+        let mut need_repaint = false;
+        ui.memory_mut(|m| {
+            if m.focused() != Some(canvas_id) {
+                m.request_focus(canvas_id);
+                need_repaint = true;
+            }
+            m.set_focus_lock_filter(canvas_id, TERMINAL_EVENT_FILTER);
+        });
+        if need_repaint {
+            ui.ctx().request_repaint();
+        }
+
         let app_cursor = terminal.screen().application_cursor();
         let bracketed_paste = terminal.screen().bracketed_paste();
         let events = ui.input(|i| i.events.clone());
@@ -326,44 +349,82 @@ pub fn show_terminal_canvas(
         return output;
     }
 
-    // Paint visible rows (hybrid archived CompactLine + live vt100 viewport)
+    // Paint visible rows using per-row pre-shaped Galley cache (avoids re-shaping unchanged rows).
     let (v_rows, v_cols) = terminal.size();
     let selection = terminal.selection;
-    let mut run_text = String::with_capacity(v_cols as usize);
+    let epoch = terminal.content_epoch();
+    let font_bits = font_size.to_bits();
+
+    let cache_fully_valid = terminal.render_cache.last_epoch == epoch
+        && terminal.render_cache.last_font_bits == font_bits
+        && terminal.render_cache.last_cols == v_cols
+        && terminal.render_cache.last_selection == selection
+        && terminal.render_cache.rows.len() == v_rows as usize;
+
+    if !cache_fully_valid {
+        if terminal.render_cache.rows.len() != v_rows as usize {
+            terminal.render_cache.rows.resize(v_rows as usize, None);
+        }
+        let mut run_text = String::with_capacity(v_cols as usize);
+
+        for r in 0..v_rows {
+            let sel_cols = selection_cols_for_row(selection, r, v_cols);
+            let existing_key = terminal.render_cache.rows[r as usize]
+                .as_ref()
+                .map(|c| c.key);
+
+            let maybe_new_row = match terminal.visible_row(r) {
+                VisibleRow::History(hist_line) => {
+                    let key = hash_history_row_key(hist_line.id, font_bits, v_cols, sel_cols);
+                    if existing_key == Some(key) {
+                        None
+                    } else {
+                        Some(build_cached_history_row(
+                            &painter,
+                            hist_line,
+                            v_cols,
+                            &font_id,
+                            sel_cols,
+                            key,
+                        ))
+                    }
+                }
+                VisibleRow::Live(live_r) => {
+                    let screen = terminal.screen();
+                    let key = hash_live_row_key(screen, live_r, v_cols, font_bits, sel_cols);
+                    if existing_key == Some(key) {
+                        None
+                    } else {
+                        Some(build_cached_live_row(
+                            &painter,
+                            screen,
+                            live_r,
+                            r,
+                            v_cols,
+                            &font_id,
+                            selection,
+                            key,
+                            &mut run_text,
+                        ))
+                    }
+                }
+            };
+
+            if let Some(new_row) = maybe_new_row {
+                terminal.render_cache.rows[r as usize] = Some(new_row);
+            }
+        }
+
+        terminal.render_cache.last_epoch = epoch;
+        terminal.render_cache.last_font_bits = font_bits;
+        terminal.render_cache.last_cols = v_cols;
+        terminal.render_cache.last_selection = selection;
+    }
 
     for r in 0..v_rows {
-        let y = inner_rect.min.y + r as f32 * line_h;
-        match terminal.visible_row(r) {
-            VisibleRow::History(hist_line) => {
-                paint_compact_history_row(
-                    &painter,
-                    hist_line,
-                    r,
-                    v_cols,
-                    inner_rect.min.x,
-                    y,
-                    char_w,
-                    line_h,
-                    &font_id,
-                    selection,
-                );
-            }
-            VisibleRow::Live(live_r) => {
-                paint_live_vt100_row(
-                    &painter,
-                    terminal.screen(),
-                    live_r,
-                    r,
-                    v_cols,
-                    inner_rect.min.x,
-                    y,
-                    char_w,
-                    line_h,
-                    &font_id,
-                    selection,
-                    &mut run_text,
-                );
-            }
+        if let Some(cached) = &terminal.render_cache.rows[r as usize] {
+            let y = inner_rect.min.y + r as f32 * line_h;
+            blit_cached_row(&painter, cached, inner_rect.min.x, y, char_w, line_h);
         }
     }
 
@@ -382,15 +443,17 @@ pub fn show_terminal_canvas(
             if is_focused {
                 painter.rect_filled(cursor_rect, CornerRadius::same(2), TERM_CURSOR_BG);
                 if let Some(cell) = screen.cell(cr, cc) {
-                    let text = cell.contents();
-                    if !text.is_empty() && text != " " {
-                        painter.text(
-                            cursor_rect.min,
-                            Align2::LEFT_TOP,
-                            &text,
-                            font_id.clone(),
-                            TERM_CURSOR_FG,
-                        );
+                    if cell.has_contents() {
+                        let text = cell.contents();
+                        if !text.is_empty() && text != " " {
+                            painter.text(
+                                cursor_rect.min,
+                                Align2::LEFT_TOP,
+                                &text,
+                                font_id.clone(),
+                                TERM_CURSOR_FG,
+                            );
+                        }
                     }
                 }
             } else {
@@ -497,41 +560,148 @@ pub fn show_terminal_canvas(
     output
 }
 
-#[allow(clippy::too_many_arguments)]
-fn paint_compact_history_row(
-    painter: &egui::Painter,
-    line: &CompactLine,
+fn selection_cols_for_row(
+    selection: Option<TerminalSelection>,
     visual_row: u16,
     max_cols: u16,
+) -> Option<(u16, u16)> {
+    let sel = selection?;
+    let (start, end) = sel.normalized();
+    if visual_row < start.row || visual_row > end.row {
+        return None;
+    }
+    let c0 = if visual_row == start.row { start.col } else { 0 };
+    let c1 = if visual_row == end.row {
+        end.col.min(max_cols.saturating_sub(1))
+    } else {
+        max_cols.saturating_sub(1)
+    };
+    (c0 <= c1).then_some((c0, c1))
+}
+
+#[inline]
+fn fnv_mix(mut hash: u64, val: u64) -> u64 {
+    hash ^= val;
+    hash.wrapping_mul(0x1000_0000_01b3)
+}
+
+fn hash_history_row_key(
+    line_id: u64,
+    font_bits: u32,
+    max_cols: u16,
+    sel_cols: Option<(u16, u16)>,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv_mix(h, 1); // history tag
+    h = fnv_mix(h, line_id);
+    h = fnv_mix(h, font_bits as u64);
+    h = fnv_mix(h, max_cols as u64);
+    if let Some((c0, c1)) = sel_cols {
+        h = fnv_mix(h, ((c0 as u64) << 16) | (c1 as u64) | (1u64 << 32));
+    }
+    h
+}
+
+fn hash_live_row_key(
+    screen: &vt100::Screen,
+    live_row: u16,
+    s_cols: u16,
+    font_bits: u32,
+    sel_cols: Option<(u16, u16)>,
+) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    h = fnv_mix(h, 2); // live tag
+    h = fnv_mix(h, font_bits as u64);
+    h = fnv_mix(h, s_cols as u64);
+    if let Some((c0, c1)) = sel_cols {
+        h = fnv_mix(h, ((c0 as u64) << 16) | (c1 as u64) | (1u64 << 32));
+    }
+
+    for c in 0..s_cols {
+        let Some(cell) = screen.cell(live_row, c) else {
+            continue;
+        };
+        if cell.is_wide_continuation() {
+            continue;
+        }
+        let has_contents = cell.has_contents();
+        let has_style = cell.bgcolor() != vt100::Color::Default
+            || cell.inverse()
+            || cell.underline();
+        if !has_contents && !has_style {
+            continue;
+        }
+        let style_bits = (c as u64)
+            | ((cell.inverse() as u64) << 16)
+            | ((cell.bold() as u64) << 17)
+            | ((cell.underline() as u64) << 18)
+            | ((cell.is_wide() as u64) << 19)
+            | ((color_hash_bits(cell.fgcolor()) as u64) << 20)
+            | ((color_hash_bits(cell.bgcolor()) as u64) << 42);
+        h = fnv_mix(h, style_bits);
+        if has_contents {
+            for &b in cell.contents().as_bytes() {
+                h = fnv_mix(h, b as u64);
+            }
+        }
+    }
+    h
+}
+
+#[inline]
+fn color_hash_bits(color: vt100::Color) -> u32 {
+    match color {
+        vt100::Color::Default => 0,
+        vt100::Color::Idx(i) => 1u32 | ((i as u32) << 2),
+        vt100::Color::Rgb(r, g, b) => 2u32 | ((r as u32) << 2) | ((g as u32) << 10) | ((b as u32) << 18),
+    }
+}
+
+fn blit_cached_row(
+    painter: &egui::Painter,
+    cached: &CachedVisualRow,
     origin_x: f32,
     y: f32,
     char_w: f32,
     line_h: f32,
-    font_id: &FontId,
-    selection: Option<TerminalSelection>,
 ) {
-    // Check if this visual row overlaps the active selection.
-    let sel_cols = selection.and_then(|sel| {
-        let (start, end) = sel.normalized();
-        if visual_row < start.row || visual_row > end.row {
-            return None;
-        }
-        let c0 = if visual_row == start.row { start.col } else { 0 };
-        let c1 = if visual_row == end.row {
-            end.col.min(max_cols.saturating_sub(1))
-        } else {
-            max_cols.saturating_sub(1)
-        };
-        (c0 <= c1).then_some((c0, c1))
-    });
-
-    // Paint selection backdrop across the selected column range first.
-    if let Some((c0, c1)) = sel_cols {
-        let sel_rect = Rect::from_min_size(
-            Pos2::new(origin_x + c0 as f32 * char_w, y),
-            Vec2::new((c1 - c0 + 1) as f32 * char_w, line_h),
+    for bg in &cached.bgs {
+        let rect = Rect::from_min_size(
+            Pos2::new(origin_x + bg.start_col as f32 * char_w, y),
+            Vec2::new(bg.len_cols as f32 * char_w, line_h),
         );
-        painter.rect_filled(sel_rect, CornerRadius::ZERO, TERM_SELECTION_BG);
+        painter.rect_filled(rect, CornerRadius::ZERO, bg.color);
+    }
+    for run in &cached.runs {
+        let x = origin_x + run.start_col as f32 * char_w;
+        painter.galley(Pos2::new(x, y), std::sync::Arc::clone(&run.galley), run.fg);
+        if run.underline {
+            let uy = y + line_h - 1.5;
+            painter.line_segment(
+                [Pos2::new(x, uy), Pos2::new(x + run.len_cols as f32 * char_w, uy)],
+                Stroke::new(1.0, run.fg),
+            );
+        }
+    }
+}
+
+fn build_cached_history_row(
+    painter: &egui::Painter,
+    line: &CompactLine,
+    max_cols: u16,
+    font_id: &FontId,
+    sel_cols: Option<(u16, u16)>,
+    key: u64,
+) -> CachedVisualRow {
+    let mut bgs = Vec::new();
+    let mut runs = Vec::new();
+
+    if let Some((c0, c1)) = sel_cols {
+        bgs.push(CachedBgSpan {
+            start_col: c0,
+            len_cols: c1 - c0 + 1,
+            color: TERM_SELECTION_BG,
+        });
     }
 
     for span in line.spans.iter() {
@@ -543,14 +713,12 @@ fn paint_compact_history_row(
             continue;
         }
 
-        let x = origin_x + span.col_start as f32 * char_w;
         let span_slice = &line.text[span.byte_start as usize..span.byte_end as usize];
 
         if let Some((sel_start, sel_end)) = sel_cols {
             let span_end = span.col_start.saturating_add(visible_col_len).saturating_sub(1);
             let overlaps = !(span_end < sel_start || span.col_start > sel_end);
             if overlaps {
-                // Draw character-by-character only on the selected row segment.
                 let mut col = span.col_start;
                 for ch in span_slice.chars() {
                     if col >= max_cols {
@@ -562,26 +730,23 @@ fn paint_compact_history_row(
                         UnicodeWidthChar::width(ch).unwrap_or(1).max(1) as u16
                     };
                     let in_sel = col >= sel_start && col <= sel_end;
-                    let cx = origin_x + col as f32 * char_w;
                     if !in_sel && span.bg != TERM_BG {
-                        painter.rect_filled(
-                            Rect::from_min_size(Pos2::new(cx, y), Vec2::new(w as f32 * char_w, line_h)),
-                            CornerRadius::ZERO,
-                            span.bg,
-                        );
+                        bgs.push(CachedBgSpan {
+                            start_col: col,
+                            len_cols: w,
+                            color: span.bg,
+                        });
                     }
                     let fg = if in_sel { TERM_SELECTION_FG } else { span.fg };
                     if ch != ' ' {
-                        let mut buf = [0u8; 4];
-                        let s = ch.encode_utf8(&mut buf);
-                        painter.text(Pos2::new(cx, y), Align2::LEFT_TOP, s, font_id.clone(), fg);
-                    }
-                    if span.underline {
-                        let uy = y + line_h - 1.5;
-                        painter.line_segment(
-                            [Pos2::new(cx, uy), Pos2::new(cx + w as f32 * char_w, uy)],
-                            Stroke::new(1.0, fg),
-                        );
+                        let galley = painter.layout_no_wrap(ch.to_string(), font_id.clone(), fg);
+                        runs.push(CachedTextRun {
+                            start_col: col,
+                            len_cols: w,
+                            fg,
+                            underline: span.underline,
+                            galley,
+                        });
                     }
                     col = col.saturating_add(w);
                 }
@@ -589,39 +754,31 @@ fn paint_compact_history_row(
             }
         }
 
-        // Fast path: 1 draw call per pre-batched span!
         if span.bg != TERM_BG {
-            painter.rect_filled(
-                Rect::from_min_size(
-                    Pos2::new(x, y),
-                    Vec2::new(visible_col_len as f32 * char_w, line_h),
-                ),
-                CornerRadius::ZERO,
-                span.bg,
-            );
+            bgs.push(CachedBgSpan {
+                start_col: span.col_start,
+                len_cols: visible_col_len,
+                color: span.bg,
+            });
         }
         let draw_str = if visible_col_len < span.col_len {
             truncate_str_to_cols(span_slice, visible_col_len, span.is_wide)
         } else {
             span_slice
         };
-        if !draw_str.trim().is_empty() {
-            painter.text(
-                Pos2::new(x, y),
-                Align2::LEFT_TOP,
-                draw_str,
-                font_id.clone(),
-                span.fg,
-            );
-        }
-        if span.underline {
-            let uy = y + line_h - 1.5;
-            painter.line_segment(
-                [Pos2::new(x, uy), Pos2::new(x + visible_col_len as f32 * char_w, uy)],
-                Stroke::new(1.0, span.fg),
-            );
+        if !draw_str.trim().is_empty() || span.underline {
+            let galley = painter.layout_no_wrap(draw_str.to_owned(), font_id.clone(), span.fg);
+            runs.push(CachedTextRun {
+                start_col: span.col_start,
+                len_cols: visible_col_len,
+                fg: span.fg,
+                underline: span.underline,
+                galley,
+            });
         }
     }
+
+    CachedVisualRow { key, bgs, runs }
 }
 
 fn truncate_str_to_cols(s: &str, max_cols: u16, is_wide: bool) -> &str {
@@ -641,20 +798,20 @@ fn truncate_str_to_cols(s: &str, max_cols: u16, is_wide: bool) -> &str {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_live_vt100_row(
+fn build_cached_live_row(
     painter: &egui::Painter,
     screen: &vt100::Screen,
     live_row: u16,
     visual_row: u16,
     s_cols: u16,
-    origin_x: f32,
-    y: f32,
-    char_w: f32,
-    line_h: f32,
     font_id: &FontId,
     selection: Option<TerminalSelection>,
+    key: u64,
     run_text: &mut String,
-) {
+) -> CachedVisualRow {
+    let mut bgs = Vec::new();
+    let mut runs = Vec::new();
+
     // Pass 1: batched background spans
     let mut bg_start_col: Option<u16> = None;
     let mut bg_color = TERM_BG;
@@ -679,11 +836,11 @@ fn paint_live_vt100_row(
             Some(_) if bg_color == cell_bg => {}
             Some(start) => {
                 if bg_color != TERM_BG {
-                    let bg_rect = Rect::from_min_size(
-                        Pos2::new(origin_x + start as f32 * char_w, y),
-                        Vec2::new((c - start) as f32 * char_w, line_h),
-                    );
-                    painter.rect_filled(bg_rect, CornerRadius::ZERO, bg_color);
+                    bgs.push(CachedBgSpan {
+                        start_col: start,
+                        len_cols: c - start,
+                        color: bg_color,
+                    });
                 }
                 bg_start_col = if cell_bg != TERM_BG { Some(c) } else { None };
                 bg_color = cell_bg;
@@ -698,47 +855,48 @@ fn paint_live_vt100_row(
     }
     if let Some(start) = bg_start_col {
         if bg_color != TERM_BG {
-            let bg_rect = Rect::from_min_size(
-                Pos2::new(origin_x + start as f32 * char_w, y),
-                Vec2::new((s_cols - start) as f32 * char_w, line_h),
-            );
-            painter.rect_filled(bg_rect, CornerRadius::ZERO, bg_color);
+            bgs.push(CachedBgSpan {
+                start_col: start,
+                len_cols: s_cols - start,
+                color: bg_color,
+            });
         }
     }
 
-    // Pass 2: batched foreground text spans
+    // Pass 2: batched foreground text runs (zero-alloc empty cell fast path!)
     run_text.clear();
     let mut run_start_col: u16 = 0;
+    let mut run_len_cols: u16 = 0;
     let mut run_fg = TERM_FG;
     let mut run_underline = false;
     let mut run_has_non_space = false;
 
-    let flush_run = |painter: &egui::Painter,
+    let flush_run = |runs: &mut Vec<CachedTextRun>,
                      run_text: &mut String,
                      start_col: u16,
+                     len_cols: u16,
                      fg: Color32,
                      underline: bool,
                      has_non_space: bool| {
         if run_text.is_empty() {
             return;
         }
-        let x = origin_x + start_col as f32 * char_w;
-        if has_non_space {
-            painter.text(
-                Pos2::new(x, y),
-                Align2::LEFT_TOP,
-                run_text.as_str(),
-                font_id.clone(),
-                fg,
-            );
-        }
-        if underline {
-            let end_x = x + run_text.chars().count() as f32 * char_w;
-            let uy = y + line_h - 1.5;
-            painter.line_segment(
-                [Pos2::new(x, uy), Pos2::new(end_x, uy)],
-                Stroke::new(1.0, fg),
-            );
+        if has_non_space || underline {
+            let trimmed = if underline {
+                run_text.as_str()
+            } else {
+                run_text.trim_end_matches(' ')
+            };
+            if !trimmed.is_empty() || underline {
+                let galley = painter.layout_no_wrap(trimmed.to_owned(), font_id.clone(), fg);
+                runs.push(CachedTextRun {
+                    start_col,
+                    len_cols,
+                    fg,
+                    underline,
+                    galley,
+                });
+            }
         }
         run_text.clear();
     };
@@ -760,34 +918,63 @@ fn paint_live_vt100_row(
             vt100_color_to_egui(cell.fgcolor(), TERM_FG, cell.bold())
         };
         let underline = cell.underline();
-        let contents = cell.contents();
-        let is_wide = cell.is_wide();
 
-        if is_wide {
+        // Zero-allocation fast path for empty cells (75-90% of a typical screen!)
+        if !cell.has_contents() {
+            if run_text.is_empty() {
+                if underline {
+                    run_start_col = c;
+                    run_len_cols = 1;
+                    run_fg = fg;
+                    run_underline = true;
+                    run_has_non_space = false;
+                    run_text.push(' ');
+                }
+            } else if fg == run_fg && underline == run_underline {
+                run_len_cols = run_len_cols.saturating_add(1);
+                run_text.push(' ');
+            } else {
+                flush_run(
+                    &mut runs,
+                    run_text,
+                    run_start_col,
+                    run_len_cols,
+                    run_fg,
+                    run_underline,
+                    run_has_non_space,
+                );
+                if underline {
+                    run_start_col = c;
+                    run_len_cols = 1;
+                    run_fg = fg;
+                    run_underline = true;
+                    run_has_non_space = false;
+                    run_text.push(' ');
+                }
+            }
+            continue;
+        }
+
+        let contents = cell.contents();
+        if cell.is_wide() {
             flush_run(
-                painter,
+                &mut runs,
                 run_text,
                 run_start_col,
+                run_len_cols,
                 run_fg,
                 run_underline,
                 run_has_non_space,
             );
-            let x = origin_x + c as f32 * char_w;
             if !contents.is_empty() {
-                painter.text(
-                    Pos2::new(x, y),
-                    Align2::LEFT_TOP,
-                    &contents,
-                    font_id.clone(),
+                let galley = painter.layout_no_wrap(contents, font_id.clone(), fg);
+                runs.push(CachedTextRun {
+                    start_col: c,
+                    len_cols: 2,
                     fg,
-                );
-            }
-            if underline {
-                let uy = y + line_h - 1.5;
-                painter.line_segment(
-                    [Pos2::new(x, uy), Pos2::new(x + 2.0 * char_w, uy)],
-                    Stroke::new(1.0, fg),
-                );
+                    underline,
+                    galley,
+                });
             }
             run_has_non_space = false;
             continue;
@@ -798,6 +985,7 @@ fn paint_live_vt100_row(
 
         if run_text.is_empty() {
             run_start_col = c;
+            run_len_cols = 1;
             run_fg = fg;
             run_underline = underline;
             run_has_non_space = !is_space;
@@ -806,31 +994,38 @@ fn paint_live_vt100_row(
             if !is_space {
                 run_has_non_space = true;
             }
+            run_len_cols = run_len_cols.saturating_add(1);
             run_text.push_str(ch);
         } else {
             flush_run(
-                painter,
+                &mut runs,
                 run_text,
                 run_start_col,
+                run_len_cols,
                 run_fg,
                 run_underline,
                 run_has_non_space,
             );
             run_start_col = c;
+            run_len_cols = 1;
             run_fg = fg;
             run_underline = underline;
             run_has_non_space = !is_space;
             run_text.push_str(ch);
         }
     }
+
     flush_run(
-        painter,
+        &mut runs,
         run_text,
         run_start_col,
+        run_len_cols,
         run_fg,
         run_underline,
         run_has_non_space,
     );
+
+    CachedVisualRow { key, bgs, runs }
 }
 
 fn select_word_at(terminal: &mut VtTerminal, pos: CellPos) {
@@ -868,4 +1063,92 @@ fn select_word_at(terminal: &mut VtTerminal, pos: CellPos) {
             col: end,
         },
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_and_arrows_are_captured_by_terminal_not_egui_focus() {
+        let ctx = egui::Context::default();
+        let mut terminal = VtTerminal::new(24, 80);
+        let mut dummy_text = String::from("115200");
+        let pane_id = 1;
+        let canvas_id = terminal_canvas_id(pane_id);
+
+        // Warm up two frames so egui locks TERMINAL_EVENT_FILTER on canvas_id.
+        for _ in 0..2 {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::TopBottomPanel::top("hdr").show(ctx, |ui| {
+                    let _ = ui.button("Connect");
+                    let _ = ui.text_edit_singleline(&mut dummy_text);
+                });
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let _ = show_terminal_canvas(
+                        ui,
+                        pane_id,
+                        &mut terminal,
+                        true,
+                        true,
+                        false,
+                        false,
+                        14.0,
+                        LineEnding::Cr,
+                        false,
+                    );
+                });
+            });
+        }
+
+        // Send Tab, ArrowUp, and Escape while buttons and TextEdit exist in the UI.
+        let mut raw = egui::RawInput::default();
+        raw.events.push(Event::Key {
+            key: Key::Tab,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(Event::Key {
+            key: Key::ArrowUp,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        raw.events.push(Event::Key {
+            key: Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+
+        let mut sent_bytes = Vec::new();
+        let _ = ctx.run(raw, |ctx| {
+            egui::TopBottomPanel::top("hdr").show(ctx, |ui| {
+                let _ = ui.button("Connect");
+                let _ = ui.text_edit_singleline(&mut dummy_text);
+            });
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let out = show_terminal_canvas(
+                    ui,
+                    pane_id,
+                    &mut terminal,
+                    true,
+                    true,
+                    false,
+                    false,
+                    14.0,
+                    LineEnding::Cr,
+                    false,
+                );
+                sent_bytes = out.tx_bytes;
+            });
+        });
+
+        assert_eq!(sent_bytes, b"\t\x1b[A\x1b");
+        assert_eq!(ctx.memory(|m| m.focused()), Some(canvas_id));
+    }
 }

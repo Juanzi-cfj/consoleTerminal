@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::time::{Duration, Instant};
 
 use eframe::egui::{
     self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
@@ -9,12 +8,12 @@ use eframe::egui::{
 use crate::log_manager::{export_terminal_log, pick_save_log_path, LogRecorder};
 use crate::serial_session::{
     list_serial_ports, AvailablePort, ConnectionState, DataBitsChoice, FlowControlChoice,
-    LineEnding, ParityChoice, SerialConfig, SerialEvent, SerialHandle, StopBitsChoice,
+    LineEnding, ParityChoice, PortScanner, SerialConfig, SerialEvent, SerialHandle, StopBitsChoice,
     STANDARD_BAUD_RATES,
 };
 use crate::split_tree::{split_rect, NavDirection, PaneId, SplitDirection, SplitNode};
 use crate::terminal::{encode_paste, VtTerminal, SCROLLBACK_PRESETS};
-use crate::terminal_widget::show_terminal_canvas;
+use crate::terminal_widget::{show_terminal_canvas, terminal_canvas_id, TERMINAL_EVENT_FILTER};
 use crate::ui_theme::{
     centered_action_button, clickable_pill_badge, font_size_stepper, icon_button, paint_icon,
     pill_badge, toggle_icon_button, toolbar_icon_button, IconKind, ACCENT_AMBER, ACCENT_AMBER_SOFT,
@@ -25,7 +24,6 @@ use crate::ui_theme::{
 };
 
 const DIVIDER_THICKNESS: f32 = 7.0;
-const PORT_SCAN_INTERVAL: Duration = Duration::from_millis(1500);
 const PANE_RADIUS: u8 = 8;
 
 struct TerminalPane {
@@ -251,16 +249,17 @@ pub struct SerialConsoleApp {
     focused_pane: PaneId,
     next_id: u64,
     available_ports: Vec<AvailablePort>,
-    last_port_scan: Instant,
+    port_scanner: PortScanner,
     font_size: f32,
     last_workspace_rect: Rect,
     clipboard: Option<arboard::Clipboard>,
 }
 
 impl SerialConsoleApp {
-    pub fn new(_cc: &eframe::CreationContext<'_>) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
         let available_ports = list_serial_ports();
         let default_port = available_ports.first().map(|p| p.name.clone());
+        let port_scanner = PortScanner::start(cc.egui_ctx.clone(), available_ports.clone());
 
         let first_id = 1;
         let mut panes = BTreeMap::new();
@@ -272,7 +271,7 @@ impl SerialConsoleApp {
             focused_pane: first_id,
             next_id: 2,
             available_ports,
-            last_port_scan: Instant::now(),
+            port_scanner,
             font_size: 13.5,
             last_workspace_rect: Rect::NOTHING,
             clipboard: arboard::Clipboard::new().ok(),
@@ -286,8 +285,7 @@ impl SerialConsoleApp {
     }
 
     fn refresh_ports(&mut self) {
-        self.available_ports = list_serial_ports();
-        self.last_port_scan = Instant::now();
+        self.port_scanner.request_refresh();
     }
 
     fn port_occupied_by_other(&self, pane_id: PaneId, port_name: &str) -> bool {
@@ -370,7 +368,11 @@ impl SerialConsoleApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<PendingAction>) {
-        if ctx.wants_keyboard_input() {
+        let canvas_id = terminal_canvas_id(self.focused_pane);
+        let other_input_active = ctx.memory(|m| {
+            m.any_popup_open() || m.focused().is_some_and(|id| id != canvas_id)
+        });
+        if other_input_active {
             return;
         }
 
@@ -454,16 +456,40 @@ impl SerialConsoleApp {
             match action {
                 PendingAction::Split { target, direction } => {
                     self.split_pane(target, direction);
+                    let cid = terminal_canvas_id(self.focused_pane);
+                    ctx.memory_mut(|m| {
+                        m.request_focus(cid);
+                        m.set_focus_lock_filter(cid, TERMINAL_EVENT_FILTER);
+                    });
+                    ctx.request_repaint();
                 }
                 PendingAction::Close(target) => {
                     self.close_pane(target);
+                    let cid = terminal_canvas_id(self.focused_pane);
+                    ctx.memory_mut(|m| {
+                        m.request_focus(cid);
+                        m.set_focus_lock_filter(cid, TERMINAL_EVENT_FILTER);
+                    });
+                    ctx.request_repaint();
                 }
                 PendingAction::SinglePane(keep) => {
                     self.collapse_to_single_pane(keep);
+                    let cid = terminal_canvas_id(self.focused_pane);
+                    ctx.memory_mut(|m| {
+                        m.request_focus(cid);
+                        m.set_focus_lock_filter(cid, TERMINAL_EVENT_FILTER);
+                    });
+                    ctx.request_repaint();
                 }
                 PendingAction::Focus(target) => {
                     if self.panes.contains_key(&target) {
                         self.focused_pane = target;
+                        let cid = terminal_canvas_id(target);
+                        ctx.memory_mut(|m| {
+                            m.request_focus(cid);
+                            m.set_focus_lock_filter(cid, TERMINAL_EVENT_FILTER);
+                        });
+                        ctx.request_repaint();
                     }
                 }
                 PendingAction::Connect(target) => {
@@ -796,13 +822,34 @@ impl SerialConsoleApp {
 
 impl eframe::App for SerialConsoleApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if self.last_port_scan.elapsed() >= PORT_SCAN_INTERVAL {
-            self.refresh_ports();
+        if let Some(ports) = self.port_scanner.poll_latest() {
+            self.available_ports = ports;
         }
-        ctx.request_repaint_after(PORT_SCAN_INTERVAL);
 
         for pane in self.panes.values_mut() {
             pane.poll_serial_events();
+        }
+
+        // Ensure clicking non-text buttons never traps Tab/Arrow focus away from the active terminal.
+        let focused_canvas = terminal_canvas_id(self.focused_pane);
+        let baud_edit_ids: Vec<Id> = self
+            .panes
+            .keys()
+            .map(|&pid| Id::new(("baud_edit", pid)))
+            .collect();
+        let mut need_focus_repaint = false;
+        ctx.memory_mut(|m| {
+            let focused_is_baud = m.focused().is_some_and(|id| baud_edit_ids.contains(&id));
+            if !m.any_popup_open() && !focused_is_baud {
+                if m.focused() != Some(focused_canvas) {
+                    m.request_focus(focused_canvas);
+                    need_focus_repaint = true;
+                }
+                m.set_focus_lock_filter(focused_canvas, TERMINAL_EVENT_FILTER);
+            }
+        });
+        if need_focus_repaint {
+            ctx.request_repaint();
         }
 
         let mut actions = Vec::new();
@@ -1078,6 +1125,7 @@ fn render_pane(
     header_ui.add_enabled_ui(!port_disabled, |ui| {
         let baud_edit = ui.add(
             egui::TextEdit::singleline(&mut pane.baud_text)
+                .id(Id::new(("baud_edit", pane.id)))
                 .desired_width(58.0)
                 .font(FontId::monospace(12.0))
                 .vertical_align(Align::Center)

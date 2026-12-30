@@ -1,6 +1,7 @@
 use std::collections::VecDeque;
+use std::sync::Arc;
 
-use eframe::egui::{Color32, Key, Modifiers};
+use eframe::egui::{self, Color32, Key, Modifiers};
 use unicode_width::UnicodeWidthChar;
 
 use crate::serial_session::LineEnding;
@@ -66,8 +67,45 @@ pub struct StyledSpan {
 /// Memory-efficient archived scrollback line (~120 bytes avg vs ~4,800 bytes for a raw `vt100::Row`).
 #[derive(Debug, Clone)]
 pub struct CompactLine {
+    pub id: u64,
     pub text: Box<str>,
     pub spans: Box<[StyledSpan]>,
+}
+
+/// Pre-shaped GPU-ready background span for a single terminal row.
+#[derive(Clone)]
+pub struct CachedBgSpan {
+    pub start_col: u16,
+    pub len_cols: u16,
+    pub color: Color32,
+}
+
+/// Pre-shaped GPU-ready text run (`Arc<Galley>`) for a single terminal row.
+#[derive(Clone)]
+pub struct CachedTextRun {
+    pub start_col: u16,
+    pub len_cols: u16,
+    pub fg: Color32,
+    pub underline: bool,
+    pub galley: Arc<egui::Galley>,
+}
+
+/// Cached shaped representation of one visible terminal row to avoid re-shaping unchanged rows.
+#[derive(Clone)]
+pub struct CachedVisualRow {
+    pub key: u64,
+    pub bgs: Vec<CachedBgSpan>,
+    pub runs: Vec<CachedTextRun>,
+}
+
+/// Per-pane row-level galley cache keyed by content hash & live epoch.
+#[derive(Default)]
+pub struct RowRenderCache {
+    pub last_epoch: u64,
+    pub last_font_bits: u32,
+    pub last_cols: u16,
+    pub last_selection: Option<TerminalSelection>,
+    pub rows: Vec<Option<CachedVisualRow>>,
 }
 
 impl CompactLine {
@@ -155,10 +193,13 @@ pub struct VtTerminal {
     parser: vt100::Parser,
     vt_has_scrollback: bool,
     history: VecDeque<CompactLine>,
+    next_line_id: u64,
     rows: u16,
     cols: u16,
     scrollback_offset: usize,
     scrollback_limit: usize,
+    content_epoch: u64,
+    pub render_cache: RowRenderCache,
     pub selection: Option<TerminalSelection>,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
@@ -177,15 +218,26 @@ impl VtTerminal {
             parser: vt100::Parser::new(rows, cols, VT_STAGING_SCROLLBACK),
             vt_has_scrollback: false,
             history: VecDeque::new(),
+            next_line_id: 1,
             rows,
             cols,
             scrollback_offset: 0,
             scrollback_limit,
+            content_epoch: 1,
+            render_cache: RowRenderCache::default(),
             selection: None,
             rx_bytes: 0,
             tx_bytes: 0,
             has_content: false,
         }
+    }
+
+    pub fn content_epoch(&self) -> u64 {
+        self.content_epoch
+    }
+
+    fn bump_epoch(&mut self) {
+        self.content_epoch = self.content_epoch.wrapping_add(1);
     }
 
     pub fn screen(&self) -> &vt100::Screen {
@@ -284,6 +336,7 @@ impl VtTerminal {
         self.has_content = true;
         self.rx_bytes = self.rx_bytes.saturating_add(bytes.len() as u64);
         self.feed_and_harvest(bytes);
+        self.bump_epoch();
     }
 
     /// Feeds local echo bytes directly into the local VT100 state without inflating rx_bytes.
@@ -294,6 +347,7 @@ impl VtTerminal {
         self.has_content = true;
         self.feed_and_harvest(bytes);
         self.scroll_to_bottom();
+        self.bump_epoch();
     }
 
     /// Writes a subtle system status line into the terminal (e.g. connect/disconnect markers).
@@ -301,6 +355,7 @@ impl VtTerminal {
         self.has_content = true;
         let formatted = format!("\r\n\x1b[90m• {msg}\x1b[0m\r\n");
         self.feed_and_harvest(formatted.as_bytes());
+        self.bump_epoch();
     }
 
     /// Feeds bytes to `vt100` in bounded chunks and compacts every scrolled-off row into `self.history`.
@@ -365,7 +420,9 @@ impl VtTerminal {
         let actual_offset = self.parser.screen().scrollback();
         let readable = readable_target.min(actual_offset);
         for r in 0..readable {
-            let line = compact_screen_row(self.parser.screen(), r as u16, self.cols);
+            let line_id = self.next_line_id;
+            self.next_line_id = self.next_line_id.wrapping_add(1);
+            let line = compact_screen_row(self.parser.screen(), r as u16, self.cols, line_id);
             self.history.push_back(line);
         }
 
@@ -395,6 +452,8 @@ impl VtTerminal {
             self.parser.set_scrollback(0);
             self.scrollback_offset = self.scrollback_offset.min(self.history.len());
             self.selection = None;
+            self.render_cache.rows.clear();
+            self.bump_epoch();
         }
     }
 
@@ -414,6 +473,7 @@ impl VtTerminal {
         if next != self.scrollback_offset {
             self.scrollback_offset = next;
             self.selection = None;
+            self.bump_epoch();
         }
     }
 
@@ -425,6 +485,7 @@ impl VtTerminal {
         if clamped != self.scrollback_offset {
             self.scrollback_offset = clamped;
             self.selection = None;
+            self.bump_epoch();
         }
     }
 
@@ -432,6 +493,7 @@ impl VtTerminal {
         if self.scrollback_offset != 0 {
             self.scrollback_offset = 0;
             self.selection = None;
+            self.bump_epoch();
         }
     }
 
@@ -441,6 +503,7 @@ impl VtTerminal {
             if self.scrollback_offset != max_offset {
                 self.scrollback_offset = max_offset;
                 self.selection = None;
+                self.bump_epoch();
             }
         }
     }
@@ -450,9 +513,11 @@ impl VtTerminal {
         self.vt_has_scrollback = false;
         self.history.clear();
         self.history.shrink_to_fit();
+        self.render_cache.rows.clear();
         self.scrollback_offset = 0;
         self.selection = None;
         self.has_content = false;
+        self.bump_epoch();
     }
 
     pub fn char_at(&self, visual_row: u16, col: u16) -> Option<char> {
@@ -549,7 +614,7 @@ fn find_harvest_chunk_end(bytes: &[u8], rows: u16, cols: u16) -> usize {
 }
 
 /// Compacts a single `vt100` row into a trimmed, run-length-encoded `CompactLine`.
-fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16) -> CompactLine {
+fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16, line_id: u64) -> CompactLine {
     // Find last column that has visible content or a non-default background.
     let mut last_used_col: Option<u16> = None;
     for c in (0..cols).rev() {
@@ -578,6 +643,7 @@ fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16) -> CompactLin
 
     let Some(last_col) = last_used_col else {
         return CompactLine {
+            id: line_id,
             text: Box::from(""),
             spans: Box::from([]),
         };
@@ -637,7 +703,53 @@ fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16) -> CompactLin
             vt100_color_to_egui(cell.bgcolor(), TERM_BG, false)
         };
         let underline = cell.underline();
-        let contents = cell.contents();
+        if !cell.has_contents() && bg == TERM_BG && !underline {
+            // Fast path: empty default cell (zero heap allocation!)
+            if !in_run {
+                in_run = true;
+                run_byte_start = text.len() as u32;
+                run_col_start = c;
+                run_col_len = 1;
+                run_fg = fg;
+                run_bg = bg;
+                run_underline = false;
+                text.push(' ');
+            } else if fg == run_fg
+                && bg == run_bg
+                && !run_underline
+                && run_col_start.saturating_add(run_col_len) == c
+            {
+                run_col_len = run_col_len.saturating_add(1);
+                text.push(' ');
+            } else {
+                flush(
+                    &text,
+                    &mut spans,
+                    &mut in_run,
+                    run_byte_start,
+                    run_col_start,
+                    run_col_len,
+                    run_fg,
+                    run_bg,
+                    run_underline,
+                );
+                in_run = true;
+                run_byte_start = text.len() as u32;
+                run_col_start = c;
+                run_col_len = 1;
+                run_fg = fg;
+                run_bg = bg;
+                run_underline = false;
+                text.push(' ');
+            }
+            continue;
+        }
+
+        let contents = if cell.has_contents() {
+            cell.contents()
+        } else {
+            String::new()
+        };
 
         if cell.is_wide() {
             flush(
@@ -724,6 +836,7 @@ fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16) -> CompactLin
     );
 
     CompactLine {
+        id: line_id,
         text: text.into_boxed_str(),
         spans: spans.into_boxed_slice(),
     }
