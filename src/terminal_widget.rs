@@ -86,20 +86,28 @@ pub fn show_terminal_canvas(
     }
 
     let font_id = FontId::monospace(font_size);
+    let ppp = ui.ctx().pixels_per_point().max(0.5);
     let (char_w, line_h) = ui.fonts(|fonts| {
-        let w = fonts.glyph_width(&font_id, 'W').max(font_size * 0.55);
-        let h = (fonts.row_height(&font_id) * 1.12).max(font_size * 1.28);
-        (w, h)
+        // `epaint::text::layout` snaps each glyph cursor advance via `round_to_pixel`,
+        // so matching `round_to_pixel(glyph_width)` guarantees 0px cumulative drift between
+        // multi-character Galleys and column-indexed cursor/selection coordinates on all DPIs.
+        let raw_w = fonts.glyph_width(&font_id, '0').max(1.0);
+        let snapped_w = ((raw_w * ppp).round() / ppp).max(1.0);
+        let raw_h = (fonts.row_height(&font_id) * 1.12).max(font_size * 1.28);
+        let snapped_h = ((raw_h * ppp).round() / ppp).max(1.0);
+        (snapped_w, snapped_h)
     });
 
     let pad_left = 12.0;
     let pad_right = if show_scrollbar { 6.0 } else { 12.0 };
     let pad_y = 8.0;
+    let origin_x = ((text_area_rect.min.x + pad_left) * ppp).round() / ppp;
+    let origin_y = ((text_area_rect.min.y + pad_y) * ppp).round() / ppp;
     let inner_rect = Rect::from_min_max(
-        Pos2::new(text_area_rect.min.x + pad_left, text_area_rect.min.y + pad_y),
+        Pos2::new(origin_x, origin_y),
         Pos2::new(
-            (text_area_rect.max.x - pad_right).max(text_area_rect.min.x + pad_left + char_w),
-            (text_area_rect.max.y - pad_y).max(text_area_rect.min.y + pad_y + line_h),
+            (text_area_rect.max.x - pad_right).max(origin_x + char_w),
+            (text_area_rect.max.y - pad_y).max(origin_y + line_h),
         ),
     );
 
@@ -261,6 +269,17 @@ pub fn show_terminal_canvas(
                         terminal.scroll_to_bottom();
                     }
                 }
+                Event::Ime(egui::ImeEvent::Commit(text)) => {
+                    if is_connected && !text.is_empty() {
+                        let bytes = text.as_bytes();
+                        output.tx_bytes.extend_from_slice(bytes);
+                        if local_echo {
+                            output.local_echo_bytes.extend_from_slice(bytes);
+                        }
+                        terminal.selection = None;
+                        terminal.scroll_to_bottom();
+                    }
+                }
                 Event::Key {
                     key,
                     pressed: true,
@@ -354,9 +373,11 @@ pub fn show_terminal_canvas(
     let selection = terminal.selection;
     let epoch = terminal.content_epoch();
     let font_bits = font_size.to_bits();
+    let ppp_bits = ppp.to_bits();
 
     let cache_fully_valid = terminal.render_cache.last_epoch == epoch
         && terminal.render_cache.last_font_bits == font_bits
+        && terminal.render_cache.last_ppp_bits == ppp_bits
         && terminal.render_cache.last_cols == v_cols
         && terminal.render_cache.last_selection == selection
         && terminal.render_cache.rows.len() == v_rows as usize;
@@ -375,7 +396,8 @@ pub fn show_terminal_canvas(
 
             let maybe_new_row = match terminal.visible_row(r) {
                 VisibleRow::History(hist_line) => {
-                    let key = hash_history_row_key(hist_line.id, font_bits, v_cols, sel_cols);
+                    let key =
+                        hash_history_row_key(hist_line.id, font_bits, ppp_bits, v_cols, sel_cols);
                     if existing_key == Some(key) {
                         None
                     } else {
@@ -391,7 +413,8 @@ pub fn show_terminal_canvas(
                 }
                 VisibleRow::Live(live_r) => {
                     let screen = terminal.screen();
-                    let key = hash_live_row_key(screen, live_r, v_cols, font_bits, sel_cols);
+                    let key =
+                        hash_live_row_key(screen, live_r, v_cols, font_bits, ppp_bits, sel_cols);
                     if existing_key == Some(key) {
                         None
                     } else {
@@ -417,6 +440,7 @@ pub fn show_terminal_canvas(
 
         terminal.render_cache.last_epoch = epoch;
         terminal.render_cache.last_font_bits = font_bits;
+        terminal.render_cache.last_ppp_bits = ppp_bits;
         terminal.render_cache.last_cols = v_cols;
         terminal.render_cache.last_selection = selection;
     }
@@ -588,6 +612,7 @@ fn fnv_mix(mut hash: u64, val: u64) -> u64 {
 fn hash_history_row_key(
     line_id: u64,
     font_bits: u32,
+    ppp_bits: u32,
     max_cols: u16,
     sel_cols: Option<(u16, u16)>,
 ) -> u64 {
@@ -595,6 +620,7 @@ fn hash_history_row_key(
     h = fnv_mix(h, 1); // history tag
     h = fnv_mix(h, line_id);
     h = fnv_mix(h, font_bits as u64);
+    h = fnv_mix(h, ppp_bits as u64);
     h = fnv_mix(h, max_cols as u64);
     if let Some((c0, c1)) = sel_cols {
         h = fnv_mix(h, ((c0 as u64) << 16) | (c1 as u64) | (1u64 << 32));
@@ -607,11 +633,13 @@ fn hash_live_row_key(
     live_row: u16,
     s_cols: u16,
     font_bits: u32,
+    ppp_bits: u32,
     sel_cols: Option<(u16, u16)>,
 ) -> u64 {
     let mut h = 0xcbf2_9ce4_8422_2325u64;
     h = fnv_mix(h, 2); // live tag
     h = fnv_mix(h, font_bits as u64);
+    h = fnv_mix(h, ppp_bits as u64);
     h = fnv_mix(h, s_cols as u64);
     if let Some((c0, c1)) = sel_cols {
         h = fnv_mix(h, ((c0 as u64) << 16) | (c1 as u64) | (1u64 << 32));
@@ -631,14 +659,14 @@ fn hash_live_row_key(
         if !has_contents && !has_style {
             continue;
         }
-        let style_bits = (c as u64)
+        let flags = (c as u64)
             | ((cell.inverse() as u64) << 16)
             | ((cell.bold() as u64) << 17)
             | ((cell.underline() as u64) << 18)
-            | ((cell.is_wide() as u64) << 19)
-            | ((color_hash_bits(cell.fgcolor()) as u64) << 20)
-            | ((color_hash_bits(cell.bgcolor()) as u64) << 42);
-        h = fnv_mix(h, style_bits);
+            | ((cell.is_wide() as u64) << 19);
+        h = fnv_mix(h, flags);
+        h = fnv_mix(h, color_hash_bits(cell.fgcolor()) as u64);
+        h = fnv_mix(h, color_hash_bits(cell.bgcolor()) as u64);
         if has_contents {
             for &b in cell.contents().as_bytes() {
                 h = fnv_mix(h, b as u64);
@@ -956,7 +984,9 @@ fn build_cached_live_row(
         }
 
         let contents = cell.contents();
-        if cell.is_wide() {
+        // Isolate wide OR non-ASCII glyphs (which may come from proportional fallback fonts)
+        // so subsequent ASCII characters always snap back to exact `col * char_w`.
+        if cell.is_wide() || !contents.is_ascii() {
             flush_run(
                 &mut runs,
                 run_text,
@@ -970,7 +1000,7 @@ fn build_cached_live_row(
                 let galley = painter.layout_no_wrap(contents, font_id.clone(), fg);
                 runs.push(CachedTextRun {
                     start_col: c,
-                    len_cols: 2,
+                    len_cols: if cell.is_wide() { 2 } else { 1 },
                     fg,
                     underline,
                     galley,
@@ -1150,5 +1180,34 @@ mod tests {
 
         assert_eq!(sent_bytes, b"\t\x1b[A\x1b");
         assert_eq!(ctx.memory(|m| m.focused()), Some(canvas_id));
+    }
+
+    #[test]
+    fn snapped_char_width_matches_epaint_galley_advance_across_dpis() {
+        for ppp in [1.0_f32, 1.25, 1.5, 2.0] {
+            let ctx = egui::Context::default();
+            ctx.set_pixels_per_point(ppp);
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                let font_id = FontId::monospace(13.5);
+                let (snapped_w, glyph_xs) = ctx.fonts(|fonts| {
+                    let raw_w = fonts.glyph_width(&font_id, '0').max(1.0);
+                    let snapped = ((raw_w * ppp).round() / ppp).max(1.0);
+                    let galley = fonts.layout_no_wrap(
+                        "0123456789abcdefghijklmnopqrstuvwxyz2/".to_owned(),
+                        font_id.clone(),
+                        TERM_FG,
+                    );
+                    let xs: Vec<f32> = galley.rows[0].glyphs.iter().map(|g| g.pos.x).collect();
+                    (snapped, xs)
+                });
+                for (i, x) in glyph_xs.iter().enumerate() {
+                    let expected = i as f32 * snapped_w;
+                    assert!(
+                        (*x - expected).abs() < 0.01,
+                        "At DPI {ppp}, col {i}: glyph x ({x}) drifted from col * char_w ({expected})"
+                    );
+                }
+            });
+        }
     }
 }

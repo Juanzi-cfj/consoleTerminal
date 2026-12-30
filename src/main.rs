@@ -73,6 +73,8 @@ fn configure_fonts(ctx: &egui::Context) {
         #[cfg(target_os = "macos")]
         "/System/Library/Fonts/Monaco.ttf",
         #[cfg(target_os = "windows")]
+        r"C:\Windows\Fonts\CascadiaMono.ttf",
+        #[cfg(target_os = "windows")]
         r"C:\Windows\Fonts\consola.ttf",
         #[cfg(target_os = "windows")]
         r"C:\Windows\Fonts\lucon.ttf",

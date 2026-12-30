@@ -438,14 +438,18 @@ fn open_serial_port(config: &SerialConfig, timeout: Duration) -> Result<Box<dyn 
         return Err("Baud rate must be greater than 0".to_string());
     }
 
-    serialport::new(&config.port_name, config.baud_rate)
+    let port = serialport::new(&config.port_name, config.baud_rate)
         .data_bits(config.data_bits.to_serialport())
         .parity(config.parity.to_serialport())
         .stop_bits(config.stop_bits.to_serialport())
         .flow_control(config.flow_control.to_serialport())
         .timeout(timeout)
         .open()
-        .map_err(|e| format!("Failed to open port: {e}"))
+        .map_err(|e| format!("Failed to open port: {e}"))?;
+
+    // Clear stale driver RX/TX buffers on fresh open.
+    let _ = port.clear(serialport::ClearBuffer::All);
+    Ok(port)
 }
 
 fn notify_state(
@@ -567,6 +571,22 @@ fn run_connected_session(
     stop_flag: &Arc<AtomicBool>,
     repaint_ctx: &egui::Context,
 ) -> Option<String> {
+    // On Windows, `serialport` opens COM handles synchronously (without FILE_FLAG_OVERLAPPED).
+    // Calling ReadFile and WriteFile concurrently from two threads on a duplicated non-overlapped
+    // handle can stall or corrupt I/O on USB-UART drivers (CH340/CP210x/usbser). Use a dedicated
+    // single-thread ClearCommError (`bytes_to_read`) + `recv_timeout(2ms)` loop on Windows instead.
+    #[cfg(windows)]
+    {
+        return run_windows_single_thread_session(
+            reader_port,
+            cmd_rx,
+            event_tx,
+            stop_flag,
+            repaint_ctx,
+        );
+    }
+
+    #[cfg(not(windows))]
     if let Ok(mut writer_port) = reader_port.try_clone() {
         let conn_alive = AtomicBool::new(true);
         let mut disconnect_reason: Option<String> = None;
@@ -717,4 +737,94 @@ fn run_connected_session(
         }
         None
     }
+}
+
+#[cfg(windows)]
+fn run_windows_single_thread_session(
+    mut port: Box<dyn SerialPort>,
+    cmd_rx: &mpsc::Receiver<SerialCommand>,
+    event_tx: &mpsc::Sender<SerialEvent>,
+    stop_flag: &Arc<AtomicBool>,
+    repaint_ctx: &egui::Context,
+) -> Option<String> {
+    let _ = port.set_timeout(Duration::from_millis(2));
+    let mut buf = [0u8; 16384];
+    let mut tx_batch = Vec::with_capacity(256);
+
+    while !stop_flag.load(Ordering::Relaxed) {
+        // 1. Drain and write any queued TX keystrokes immediately (zero ReadFile contention).
+        tx_batch.clear();
+        let mut disconnected = false;
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            match cmd {
+                SerialCommand::Write(data) => tx_batch.extend_from_slice(&data),
+                SerialCommand::Disconnect => {
+                    disconnected = true;
+                    break;
+                }
+            }
+        }
+        if !tx_batch.is_empty() {
+            if let Err(err) = port.write_all(&tx_batch) {
+                return Some(format!("Write error: {err}"));
+            }
+        }
+        if disconnected {
+            stop_flag.store(true, Ordering::SeqCst);
+            return None;
+        }
+
+        // 2. Check queued RX bytes via ClearCommError (also immediately detects USB unplug).
+        match port.bytes_to_read() {
+            Ok(avail) if avail > 0 => {
+                let to_read = (avail as usize).min(buf.len());
+                match port.read(&mut buf[..to_read]) {
+                    Ok(n) if n > 0 => {
+                        if event_tx.send(SerialEvent::Data(buf[..n].to_vec())).is_err() {
+                            return None;
+                        }
+                        repaint_ctx.request_repaint();
+                        continue;
+                    }
+                    Ok(_) => {}
+                    Err(err)
+                        if err.kind() == io::ErrorKind::TimedOut
+                            || err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(err) => {
+                        return Some(format!("Read error: {err}"));
+                    }
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Some(format!("Serial device disconnected: {err}"));
+            }
+        }
+
+        // 3. Sleep briefly waiting for the next keystroke (wakes in <0.1ms on TX, <=2ms for RX).
+        match cmd_rx.recv_timeout(Duration::from_millis(2)) {
+            Ok(SerialCommand::Write(data)) => {
+                tx_batch.clear();
+                tx_batch.extend_from_slice(&data);
+                while let Ok(cmd) = cmd_rx.try_recv() {
+                    match cmd {
+                        SerialCommand::Write(more) => tx_batch.extend_from_slice(&more),
+                        SerialCommand::Disconnect => {
+                            stop_flag.store(true, Ordering::SeqCst);
+                            return None;
+                        }
+                    }
+                }
+                if let Err(err) = port.write_all(&tx_batch) {
+                    return Some(format!("Write error: {err}"));
+                }
+            }
+            Ok(SerialCommand::Disconnect) | Err(mpsc::RecvTimeoutError::Disconnected) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                return None;
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+        }
+    }
+    None
 }

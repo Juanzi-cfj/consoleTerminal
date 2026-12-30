@@ -98,11 +98,12 @@ pub struct CachedVisualRow {
     pub runs: Vec<CachedTextRun>,
 }
 
-/// Per-pane row-level galley cache keyed by content hash & live epoch.
+/// Per-pane row-level galley cache keyed by content hash, font size, DPI, & live epoch.
 #[derive(Default)]
 pub struct RowRenderCache {
     pub last_epoch: u64,
     pub last_font_bits: u32,
+    pub last_ppp_bits: u32,
     pub last_cols: u16,
     pub last_selection: Option<TerminalSelection>,
     pub rows: Vec<Option<CachedVisualRow>>,
@@ -751,7 +752,7 @@ fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16, line_id: u64)
             String::new()
         };
 
-        if cell.is_wide() {
+        if cell.is_wide() || !contents.is_ascii() {
             flush(
                 &text,
                 &mut spans,
@@ -773,11 +774,11 @@ fn compact_screen_row(screen: &vt100::Screen, row: u16, cols: u16, line_id: u64)
                 byte_start: bs,
                 byte_end: text.len() as u32,
                 col_start: c,
-                col_len: 2,
+                col_len: if cell.is_wide() { 2 } else { 1 },
                 fg,
                 bg,
                 underline,
-                is_wide: true,
+                is_wide: cell.is_wide(),
             });
             continue;
         }
