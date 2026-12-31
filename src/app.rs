@@ -1,11 +1,15 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    self, Align, Color32, CornerRadius, CursorIcon, FontId, Frame, Id, Key, Layout, Margin,
+    self, Align, Color32, CornerRadius, CursorIcon, Event, FontId, Frame, Id, Key, Layout, Margin,
     Modifiers, PopupCloseBehavior, Pos2, Rect, RichText, Sense, Stroke, StrokeKind, Vec2,
 };
 
 use crate::log_manager::{export_terminal_log, pick_save_log_path, LogRecorder};
+use crate::macro_manager::{
+    MacroPlayback, MacroRecorder, MacroShortcut, MacroStep, MacroStore, PlaybackPoll,
+};
 use crate::serial_session::{
     list_serial_ports, AvailablePort, ConnectionState, DataBitsChoice, FlowControlChoice,
     LineEnding, ParityChoice, PortScanner, SerialConfig, SerialEvent, SerialHandle, StopBitsChoice,
@@ -226,6 +230,18 @@ impl TerminalPane {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ShortcutCaptureTarget {
+    Draft,
+    Saved(u64),
+}
+
+struct PendingMacroSave {
+    name: String,
+    shortcut: Option<MacroShortcut>,
+    steps: Vec<MacroStep>,
+}
+
 enum PendingAction {
     Split {
         target: PaneId,
@@ -241,6 +257,11 @@ enum PendingAction {
     SaveLog(PaneId),
     Paste(PaneId),
     Copy(String),
+    RunMacro {
+        macro_id: u64,
+        target: PaneId,
+    },
+    StopMacroPlayback(PaneId),
 }
 
 pub struct SerialConsoleApp {
@@ -253,6 +274,17 @@ pub struct SerialConsoleApp {
     font_size: f32,
     last_workspace_rect: Rect,
     clipboard: Option<arboard::Clipboard>,
+    // Macro state
+    macro_store: MacroStore,
+    show_macro_panel: bool,
+    macro_recorder: Option<MacroRecorder>,
+    pending_macro_save: Option<PendingMacroSave>,
+    editing_macro_name: Option<(u64, String)>,
+    capturing_shortcut: Option<ShortcutCaptureTarget>,
+    expanded_macros: BTreeSet<u64>,
+    macro_feedback: Option<(String, bool)>, // (message, is_error)
+    playbacks: BTreeMap<PaneId, MacroPlayback>,
+    macro_panel_text_focused: bool,
 }
 
 impl SerialConsoleApp {
@@ -275,6 +307,16 @@ impl SerialConsoleApp {
             font_size: 13.5,
             last_workspace_rect: Rect::NOTHING,
             clipboard: arboard::Clipboard::new().ok(),
+            macro_store: MacroStore::load_default(),
+            show_macro_panel: false,
+            macro_recorder: None,
+            pending_macro_save: None,
+            editing_macro_name: None,
+            capturing_shortcut: None,
+            expanded_macros: BTreeSet::new(),
+            macro_feedback: None,
+            playbacks: BTreeMap::new(),
+            macro_panel_text_focused: false,
         }
     }
 
@@ -338,6 +380,14 @@ impl SerialConsoleApp {
             return;
         }
         if let Some(next_focus) = self.root.remove_leaf(target) {
+            self.playbacks.remove(&target);
+            if self
+                .macro_recorder
+                .as_ref()
+                .is_some_and(|r| r.target_pane() == target)
+            {
+                self.macro_recorder = None;
+            }
             if let Some(mut removed) = self.panes.remove(&target) {
                 removed.disconnect(false);
             }
@@ -353,11 +403,186 @@ impl SerialConsoleApp {
         }
         let removed_ids = self.root.collapse_to(keep);
         for id in removed_ids {
+            self.playbacks.remove(&id);
+            if self
+                .macro_recorder
+                .as_ref()
+                .is_some_and(|r| r.target_pane() == id)
+            {
+                self.macro_recorder = None;
+            }
             if let Some(mut removed) = self.panes.remove(&id) {
                 removed.disconnect(false);
             }
         }
         self.focused_pane = keep;
+    }
+
+    fn start_macro_recording(&mut self) {
+        let target = self.focused_pane;
+        let is_connected = self.panes.get(&target).is_some_and(|p| p.is_connected());
+        if !is_connected {
+            self.macro_feedback = Some((
+                "Connect a serial port on the active pane before recording".to_string(),
+                true,
+            ));
+            return;
+        }
+        self.playbacks.remove(&target);
+        self.pending_macro_save = None;
+        self.capturing_shortcut = None;
+        self.macro_feedback = None;
+        self.macro_recorder = Some(MacroRecorder::start(target));
+    }
+
+    fn stop_macro_recording(&mut self, save_draft: bool) {
+        let Some(recorder) = self.macro_recorder.take() else {
+            return;
+        };
+        if !save_draft {
+            self.macro_feedback = None;
+            return;
+        }
+        let steps = recorder.finish();
+        if steps.is_empty() {
+            self.macro_feedback = Some(("No commands were recorded".to_string(), true));
+            return;
+        }
+        self.show_macro_panel = true;
+        self.pending_macro_save = Some(PendingMacroSave {
+            name: self.macro_store.next_default_name(),
+            shortcut: None,
+            steps,
+        });
+        self.macro_feedback = None;
+    }
+
+    fn tick_macro_playbacks(&mut self, ctx: &egui::Context) {
+        if self.playbacks.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let pane_ids: Vec<PaneId> = self.playbacks.keys().copied().collect();
+        let mut min_wait: Option<Duration> = None;
+
+        for pane_id in pane_ids {
+            let connected = self.panes.get(&pane_id).is_some_and(|p| p.is_connected());
+            if !connected {
+                self.playbacks.remove(&pane_id);
+                continue;
+            }
+
+            let mut remove_after = false;
+            if let Some(pb) = self.playbacks.get_mut(&pane_id) {
+                loop {
+                    match pb.poll_due(now) {
+                        PlaybackPoll::Fire { payload, finished } => {
+                            if let Some(pane) = self.panes.get_mut(&pane_id) {
+                                let echo = if pane.config.local_echo {
+                                    payload.clone()
+                                } else {
+                                    Vec::new()
+                                };
+                                pane.send_bytes(payload, echo);
+                                pane.terminal.scroll_to_bottom();
+                            }
+                            if finished {
+                                remove_after = true;
+                                break;
+                            }
+                        }
+                        PlaybackPoll::Waiting(wait) => {
+                            min_wait = Some(match min_wait {
+                                Some(prev) => prev.min(wait),
+                                None => wait,
+                            });
+                            break;
+                        }
+                        PlaybackPoll::Done => {
+                            remove_after = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            if remove_after {
+                self.playbacks.remove(&pane_id);
+            }
+        }
+
+        if let Some(wait) = min_wait {
+            ctx.request_repaint_after(wait.max(Duration::from_millis(4)));
+        }
+    }
+
+    fn handle_shortcut_capture(&mut self, ctx: &egui::Context) -> bool {
+        let Some(target) = self.capturing_shortcut else {
+            return false;
+        };
+
+        let mut captured: Option<Result<MacroShortcut, ()>> = None;
+        ctx.input_mut(|input| {
+            for ev in &input.events {
+                if let Event::Key {
+                    key,
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                    ..
+                } = ev
+                {
+                    if *key == Key::Escape {
+                        captured = Some(Err(()));
+                        break;
+                    }
+                    if let Some(sc) = MacroShortcut::from_egui(*modifiers, *key) {
+                        captured = Some(Ok(sc));
+                        break;
+                    }
+                }
+            }
+            // Swallow keyboard events while waiting for a shortcut capture.
+            input
+                .events
+                .retain(|ev| !matches!(ev, Event::Key { .. } | Event::Text(_)));
+        });
+
+        match captured {
+            Some(Err(())) => {
+                self.capturing_shortcut = None;
+                self.macro_feedback = None;
+            }
+            Some(Ok(sc)) => match target {
+                ShortcutCaptureTarget::Draft => {
+                    match self.macro_store.check_shortcut_available(&sc, None) {
+                        Ok(()) => {
+                            if let Some(draft) = &mut self.pending_macro_save {
+                                draft.shortcut = Some(sc);
+                            }
+                            self.capturing_shortcut = None;
+                            self.macro_feedback = None;
+                        }
+                        Err(err) => {
+                            self.macro_feedback = Some((err, true));
+                        }
+                    }
+                }
+                ShortcutCaptureTarget::Saved(macro_id) => {
+                    match self.macro_store.set_shortcut(macro_id, Some(sc)) {
+                        Ok(()) => {
+                            self.capturing_shortcut = None;
+                            self.macro_feedback = None;
+                        }
+                        Err(err) => {
+                            self.macro_feedback = Some((err, true));
+                        }
+                    }
+                }
+            },
+            None => {}
+        }
+
+        true
     }
 
     fn read_clipboard_text(&mut self) -> Option<String> {
@@ -368,6 +593,9 @@ impl SerialConsoleApp {
     }
 
     fn handle_global_shortcuts(&mut self, ctx: &egui::Context, actions: &mut Vec<PendingAction>) {
+        if self.capturing_shortcut.is_some() || self.macro_panel_text_focused {
+            return;
+        }
         let canvas_id = terminal_canvas_id(self.focused_pane);
         let other_input_active = ctx.memory(|m| {
             m.any_popup_open() || m.focused().is_some_and(|id| id != canvas_id)
@@ -379,8 +607,24 @@ impl SerialConsoleApp {
         let focused = self.focused_pane;
         let can_close = self.root.leaf_count() > 1;
         let workspace_rect = self.last_workspace_rect;
+        let bound_macros: Vec<(u64, MacroShortcut)> = self
+            .macro_store
+            .macros
+            .iter()
+            .filter_map(|m| m.shortcut.clone().map(|sc| (m.id, sc)))
+            .collect();
 
         ctx.input_mut(|input| {
+            // Check user-bound macro hotkeys first and consume them so they never leak to serial TX.
+            for (macro_id, sc) in &bound_macros {
+                if sc.consume_from_input(input) {
+                    actions.push(PendingAction::RunMacro {
+                        macro_id: *macro_id,
+                        target: focused,
+                    });
+                    return;
+                }
+            }
             if is_split_horizontal_shortcut(input) {
                 actions.push(PendingAction::Split {
                     target: focused,
@@ -511,6 +755,7 @@ impl SerialConsoleApp {
                     }
                 }
                 PendingAction::Disconnect(target) => {
+                    self.playbacks.remove(&target);
                     if let Some(pane) = self.panes.get_mut(&target) {
                         pane.disconnect(true);
                     }
@@ -540,6 +785,11 @@ impl SerialConsoleApp {
                                 let bracketed = pane.terminal.screen().bracketed_paste();
                                 let (tx, echo) =
                                     encode_paste(&text, bracketed, pane.config.line_ending);
+                                if let Some(rec) = &mut self.macro_recorder {
+                                    if rec.target_pane() == target {
+                                        rec.record_tx(&tx);
+                                    }
+                                }
                                 let echo_bytes = if pane.config.local_echo {
                                     echo
                                 } else {
@@ -550,6 +800,33 @@ impl SerialConsoleApp {
                             }
                         }
                     }
+                }
+                PendingAction::RunMacro { macro_id, target } => {
+                    let Some(def) = self.macro_store.find(macro_id).cloned() else {
+                        continue;
+                    };
+                    let is_connected = self.panes.get(&target).is_some_and(|p| p.is_connected());
+                    if !is_connected {
+                        self.macro_feedback = Some((
+                            format!("Connect a serial port to run \"{}\"", def.name),
+                            true,
+                        ));
+                        if let Some(pane) = self.panes.get_mut(&target) {
+                            pane.terminal.push_system_notice(&format!(
+                                "Cannot run macro \"{}\": serial port is not connected",
+                                def.name
+                            ));
+                        }
+                        continue;
+                    }
+                    if let Some(pb) = MacroPlayback::start(&def) {
+                        self.playbacks.insert(target, pb);
+                        self.macro_feedback = None;
+                        ctx.request_repaint();
+                    }
+                }
+                PendingAction::StopMacroPlayback(target) => {
+                    self.playbacks.remove(&target);
                 }
             }
         }
@@ -671,6 +948,65 @@ impl SerialConsoleApp {
                     // Optically centered font-size stepper
                     font_size_stepper(ui, &mut self.font_size);
 
+                    ui.separator();
+
+                    // Macros drawer toggle button
+                    let macro_label = if self.macro_store.macros.is_empty() {
+                        "Macros".to_string()
+                    } else {
+                        format!("Macros ({})", self.macro_store.macros.len())
+                    };
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::Macro,
+                        &macro_label,
+                        "Open Macro Recorder & Hotkey Manager",
+                        true,
+                        self.macro_recorder.is_some(),
+                    )
+                    .clicked()
+                    {
+                        self.show_macro_panel = !self.show_macro_panel;
+                    }
+
+                    // Active macro recording quick-stop pill in toolbar
+                    if let Some(rec) = &self.macro_recorder {
+                        let rec_text = format!(
+                            "REC MACRO ({}) · Stop",
+                            rec.step_count()
+                        );
+                        if clickable_pill_badge(
+                            ui,
+                            &rec_text,
+                            ACCENT_RED_SOFT,
+                            Color32::from_rgb(252, 165, 165),
+                            ACCENT_RED,
+                            "Click to stop macro recording and save",
+                        )
+                        .clicked()
+                        {
+                            self.stop_macro_recording(true);
+                        }
+                    }
+
+                    // Active macro playback quick-stop pill for focused pane
+                    if let Some(pb) = self.playbacks.get(&focused) {
+                        let (done, total) = pb.progress();
+                        let pb_text = format!("Running {} ({done}/{total}) · Stop", pb.macro_name());
+                        if clickable_pill_badge(
+                            ui,
+                            &pb_text,
+                            ACCENT_BLUE_SOFT,
+                            ACCENT_BLUE,
+                            ACCENT_BLUE,
+                            "Click to stop running macro on active pane",
+                        )
+                        .clicked()
+                        {
+                            actions.push(PendingAction::StopMacroPlayback(focused));
+                        }
+                    }
+
                     // Right-aligned live status & shortcuts help
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let _ = icon_button(ui, IconKind::Help, shortcuts_help_text(), false);
@@ -718,11 +1054,13 @@ impl SerialConsoleApp {
         bounds: Rect,
         ui: &mut egui::Ui,
         panes: &mut BTreeMap<PaneId, TerminalPane>,
+        macro_recorder: &mut Option<MacroRecorder>,
         available_ports: &[AvailablePort],
         occupied_ports: &[(PaneId, String)],
         focused_pane: PaneId,
         total_panes: usize,
         font_size: f32,
+        suppress_terminal_keys: bool,
         actions: &mut Vec<PendingAction>,
     ) {
         match node {
@@ -733,11 +1071,13 @@ impl SerialConsoleApp {
                         ui,
                         bounds,
                         pane,
+                        macro_recorder,
                         available_ports,
                         occupied_ports,
                         focused_pane == id,
                         total_panes > 1,
                         font_size,
+                        suppress_terminal_keys,
                         actions,
                     );
                 }
@@ -756,11 +1096,13 @@ impl SerialConsoleApp {
                     r1,
                     ui,
                     panes,
+                    macro_recorder,
                     available_ports,
                     occupied_ports,
                     focused_pane,
                     total_panes,
                     font_size,
+                    suppress_terminal_keys,
                     actions,
                 );
                 Self::render_split_node(
@@ -768,11 +1110,13 @@ impl SerialConsoleApp {
                     r2,
                     ui,
                     panes,
+                    macro_recorder,
                     available_ports,
                     occupied_ports,
                     focused_pane,
                     total_panes,
                     font_size,
+                    suppress_terminal_keys,
                     actions,
                 );
 
@@ -818,6 +1162,650 @@ impl SerialConsoleApp {
             }
         }
     }
+    fn render_macro_panel(&mut self, ctx: &egui::Context, actions: &mut Vec<PendingAction>) {
+        if !self.show_macro_panel {
+            self.macro_panel_text_focused = false;
+            return;
+        }
+
+        let focused_pane = self.focused_pane;
+        let mut any_text_focused = false;
+
+        egui::SidePanel::right("macro_panel")
+            .resizable(true)
+            .default_width(300.0)
+            .min_width(250.0)
+            .max_width(440.0)
+            .frame(
+                Frame::new()
+                    .fill(TOOLBAR_BG)
+                    .inner_margin(Margin::same(10))
+                    .stroke(Stroke::new(1.0, TOOLBAR_BORDER)),
+            )
+            .show(ctx, |ui| {
+                // Panel header
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Macros")
+                            .strong()
+                            .size(14.0)
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icon_button(ui, IconKind::ClosePane, "Close Macros Panel", false)
+                            .clicked()
+                        {
+                            self.show_macro_panel = false;
+                            self.capturing_shortcut = None;
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Section 1: Recording controls
+                if let Some(rec) = &self.macro_recorder {
+                    let rec_pane = rec.target_pane();
+                    let port_label = self
+                        .panes
+                        .get(&rec_pane)
+                        .map(|p| short_port_name(&p.config.port_name).to_string())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| format!("Pane {rec_pane}"));
+                    let steps = rec.step_count();
+                    let elapsed = rec.elapsed().as_secs_f32();
+
+                    let mut stop_and_save = false;
+                    let mut cancel_rec = false;
+                    Frame::new()
+                        .fill(ACCENT_RED_SOFT)
+                        .stroke(Stroke::new(1.0, Color32::from_rgb(252, 165, 165)))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(format!("Recording on {port_label}"))
+                                    .strong()
+                                    .size(12.5)
+                                    .color(ACCENT_RED),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{steps} step(s) · {elapsed:.1}s  (type commands in terminal)"
+                                ))
+                                .size(11.5)
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if centered_action_button(
+                                    ui,
+                                    "Stop & Save",
+                                    ACCENT_RED,
+                                    Color32::from_rgb(185, 28, 28),
+                                    None,
+                                    Color32::WHITE,
+                                    96.0,
+                                )
+                                .clicked()
+                                {
+                                    stop_and_save = true;
+                                }
+                                if centered_action_button(
+                                    ui,
+                                    "Cancel",
+                                    Color32::WHITE,
+                                    Color32::from_rgb(241, 245, 249),
+                                    Some(PANE_BORDER_UNFOCUSED),
+                                    TEXT_PRIMARY,
+                                    66.0,
+                                )
+                                .clicked()
+                                {
+                                    cancel_rec = true;
+                                }
+                            });
+                        });
+                    if stop_and_save {
+                        self.stop_macro_recording(true);
+                    } else if cancel_rec {
+                        self.stop_macro_recording(false);
+                    }
+                    ctx.request_repaint_after(Duration::from_millis(200));
+                } else {
+                    if toolbar_icon_button(
+                        ui,
+                        IconKind::RecordLog,
+                        "Record New Macro",
+                        "Record commands and timing gaps on the currently focused pane",
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        self.start_macro_recording();
+                    }
+                }
+
+                // Inline feedback banner (errors / validation)
+                if let Some((msg, is_err)) = &self.macro_feedback {
+                    ui.add_space(6.0);
+                    let (bg, border, fg) = if *is_err {
+                        (
+                            ACCENT_RED_SOFT,
+                            Color32::from_rgb(252, 165, 165),
+                            ACCENT_RED,
+                        )
+                    } else {
+                        (ACCENT_GREEN_SOFT, ACCENT_GREEN, ACCENT_GREEN)
+                    };
+                    Frame::new()
+                        .fill(bg)
+                        .stroke(Stroke::new(1.0, border))
+                        .corner_radius(CornerRadius::same(6))
+                        .inner_margin(Margin::symmetric(8, 5))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).size(11.5).color(fg));
+                        });
+                }
+
+                // Section 2: Save newly recorded macro draft
+                let mut draft_save_clicked = false;
+                let mut draft_discard_clicked = false;
+                let mut draft_bind_clicked = false;
+                let mut draft_clear_sc = false;
+
+                if let Some(draft) = &mut self.pending_macro_save {
+                    ui.add_space(8.0);
+                    let total_ms: u64 = draft.steps.iter().map(|s| s.delay_ms).sum();
+                    Frame::new()
+                        .fill(Color32::WHITE)
+                        .stroke(Stroke::new(1.2, ACCENT_BLUE))
+                        .corner_radius(CornerRadius::same(8))
+                        .inner_margin(Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new("Save Recorded Macro")
+                                    .strong()
+                                    .size(12.5)
+                                    .color(ACCENT_BLUE),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} step(s) · {:.2}s total gap",
+                                    draft.steps.len(),
+                                    total_ms as f64 / 1000.0
+                                ))
+                                .size(11.0)
+                                .color(TEXT_MUTED),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(RichText::new("Name").size(11.5).color(TEXT_SECONDARY));
+                            let name_edit = ui.add(
+                                egui::TextEdit::singleline(&mut draft.name)
+                                    .id(Id::new("macro_draft_name"))
+                                    .desired_width(f32::INFINITY)
+                                    .hint_text("e.g. Boot Diagnostics"),
+                            );
+                            if name_edit.has_focus() {
+                                any_text_focused = true;
+                            }
+
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Hotkey").size(11.5).color(TEXT_SECONDARY),
+                                );
+                                let capturing =
+                                    self.capturing_shortcut == Some(ShortcutCaptureTarget::Draft);
+                                let sc_label = if capturing {
+                                    "Press keys... (Esc)".to_string()
+                                } else if let Some(sc) = &draft.shortcut {
+                                    sc.display_label()
+                                } else {
+                                    "Bind Key".to_string()
+                                };
+                                let (bg, hover, border, fg) = if capturing {
+                                    (ACCENT_BLUE, ACCENT_BLUE_HOVER, None, Color32::WHITE)
+                                } else if draft.shortcut.is_some() {
+                                    (
+                                        ACCENT_BLUE_SOFT,
+                                        Color32::from_rgb(191, 219, 254),
+                                        Some(ACCENT_BLUE),
+                                        ACCENT_BLUE,
+                                    )
+                                } else {
+                                    (
+                                        Color32::from_rgb(248, 250, 252),
+                                        Color32::from_rgb(238, 242, 248),
+                                        Some(PANE_BORDER_UNFOCUSED),
+                                        TEXT_SECONDARY,
+                                    )
+                                };
+                                if centered_action_button(ui, &sc_label, bg, hover, border, fg, 76.0)
+                                    .clicked()
+                                {
+                                    draft_bind_clicked = true;
+                                }
+                                if draft.shortcut.is_some()
+                                    && icon_button(
+                                        ui,
+                                        IconKind::ClosePane,
+                                        "Clear hotkey",
+                                        true,
+                                    )
+                                    .clicked()
+                                {
+                                    draft_clear_sc = true;
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                if centered_action_button(
+                                    ui,
+                                    "Save Macro",
+                                    ACCENT_BLUE,
+                                    ACCENT_BLUE_HOVER,
+                                    None,
+                                    Color32::WHITE,
+                                    88.0,
+                                )
+                                .clicked()
+                                {
+                                    draft_save_clicked = true;
+                                }
+                                if centered_action_button(
+                                    ui,
+                                    "Discard",
+                                    Color32::WHITE,
+                                    Color32::from_rgb(241, 245, 249),
+                                    Some(PANE_BORDER_UNFOCUSED),
+                                    TEXT_PRIMARY,
+                                    66.0,
+                                )
+                                .clicked()
+                                {
+                                    draft_discard_clicked = true;
+                                }
+                            });
+                        });
+                }
+
+                if draft_bind_clicked {
+                    if self.capturing_shortcut == Some(ShortcutCaptureTarget::Draft) {
+                        self.capturing_shortcut = None;
+                    } else {
+                        self.capturing_shortcut = Some(ShortcutCaptureTarget::Draft);
+                        self.macro_feedback = None;
+                    }
+                }
+                if draft_clear_sc {
+                    if let Some(draft) = &mut self.pending_macro_save {
+                        draft.shortcut = None;
+                    }
+                    if self.capturing_shortcut == Some(ShortcutCaptureTarget::Draft) {
+                        self.capturing_shortcut = None;
+                    }
+                }
+                if draft_save_clicked {
+                    if let Some(draft) = self.pending_macro_save.take() {
+                        match self.macro_store.add_macro(
+                            draft.name.clone(),
+                            draft.shortcut.clone(),
+                            draft.steps.clone(),
+                        ) {
+                            Ok(_) => {
+                                self.capturing_shortcut = None;
+                                self.macro_feedback = None;
+                            }
+                            Err(err) => {
+                                self.pending_macro_save = Some(draft);
+                                self.macro_feedback = Some((err, true));
+                            }
+                        }
+                    }
+                } else if draft_discard_clicked {
+                    self.pending_macro_save = None;
+                    if self.capturing_shortcut == Some(ShortcutCaptureTarget::Draft) {
+                        self.capturing_shortcut = None;
+                    }
+                    self.macro_feedback = None;
+                }
+
+                ui.add_space(8.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                // Section 3: Saved macros list
+                if self.macro_store.macros.is_empty() {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space(20.0);
+                        ui.label(
+                            RichText::new("No Saved Macros")
+                                .strong()
+                                .size(13.0)
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Click \"Record New Macro\", type commands in the terminal, then save and bind a hotkey.",
+                            )
+                            .size(11.5)
+                            .color(TEXT_MUTED),
+                        );
+                    });
+                } else {
+                    let macro_ids: Vec<u64> = self.macro_store.macros.iter().map(|m| m.id).collect();
+                    let mut to_delete: Option<u64> = None;
+                    let mut to_clear_shortcut: Option<u64> = None;
+                    let mut delay_updates: Vec<(u64, usize, u64)> = Vec::new();
+                    let mut commit_rename: Option<(u64, String)> = None;
+                    let mut cancel_rename = false;
+
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            for id in macro_ids {
+                                let Some(m) = self.macro_store.find(id).cloned() else {
+                                    continue;
+                                };
+                                let is_playing_here = self
+                                    .playbacks
+                                    .get(&focused_pane)
+                                    .is_some_and(|pb| pb.macro_id() == id);
+                                let is_expanded = self.expanded_macros.contains(&id);
+                                let is_capturing_this =
+                                    self.capturing_shortcut == Some(ShortcutCaptureTarget::Saved(id));
+
+                                Frame::new()
+                                    .fill(Color32::WHITE)
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        if is_playing_here || is_capturing_this {
+                                            ACCENT_BLUE
+                                        } else {
+                                            PANE_BORDER_UNFOCUSED
+                                        },
+                                    ))
+                                    .corner_radius(CornerRadius::same(8))
+                                    .inner_margin(Margin::same(8))
+                                    .show(ui, |ui| {
+                                        // Row 1: Macro name (or inline rename) + Play/Stop + Rename + Delete
+                                        ui.horizontal(|ui| {
+                                            let editing_this = self
+                                                .editing_macro_name
+                                                .as_ref()
+                                                .is_some_and(|(eid, _)| *eid == id);
+
+                                            if editing_this {
+                                                if let Some((_, ref mut buf)) =
+                                                    self.editing_macro_name
+                                                {
+                                                    let resp = ui.add(
+                                                        egui::TextEdit::singleline(buf)
+                                                            .id(Id::new("macro_rename_input"))
+                                                            .desired_width(120.0),
+                                                    );
+                                                    if resp.has_focus() {
+                                                        any_text_focused = true;
+                                                    }
+                                                    if resp.lost_focus()
+                                                        && ui.input(|i| i.key_pressed(Key::Enter))
+                                                    {
+                                                        commit_rename = Some((id, buf.clone()));
+                                                    } else if ui
+                                                        .input(|i| i.key_pressed(Key::Escape))
+                                                    {
+                                                        cancel_rename = true;
+                                                    }
+                                                    if ui.small_button("OK").clicked() {
+                                                        commit_rename = Some((id, buf.clone()));
+                                                    }
+                                                }
+                                            } else {
+                                                ui.label(
+                                                    RichText::new(&m.name)
+                                                        .strong()
+                                                        .size(12.5)
+                                                        .color(TEXT_PRIMARY),
+                                                );
+                                            }
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    ui.spacing_mut().item_spacing.x = 2.0;
+                                                    if icon_button(
+                                                        ui,
+                                                        IconKind::Trash,
+                                                        "Delete Macro",
+                                                        true,
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        to_delete = Some(id);
+                                                    }
+                                                    if !editing_this
+                                                        && icon_button(
+                                                            ui,
+                                                            IconKind::Edit,
+                                                            "Rename Macro",
+                                                            false,
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.editing_macro_name =
+                                                            Some((id, m.name.clone()));
+                                                    }
+                                                    if is_playing_here {
+                                                        if toggle_icon_button(
+                                                            ui,
+                                                            IconKind::Stop,
+                                                            "Stop Macro",
+                                                            true,
+                                                            ACCENT_RED,
+                                                            ACCENT_RED_SOFT,
+                                                            Color32::from_rgb(252, 165, 165),
+                                                        )
+                                                        .clicked()
+                                                        {
+                                                            actions.push(
+                                                                PendingAction::StopMacroPlayback(
+                                                                    focused_pane,
+                                                                ),
+                                                            );
+                                                        }
+                                                    } else if toggle_icon_button(
+                                                        ui,
+                                                        IconKind::Play,
+                                                        "Run Macro on Active Pane",
+                                                        true,
+                                                        ACCENT_GREEN,
+                                                        ACCENT_GREEN_SOFT,
+                                                        Color32::from_rgb(134, 239, 172),
+                                                    )
+                                                    .clicked()
+                                                    {
+                                                        actions.push(PendingAction::RunMacro {
+                                                            macro_id: id,
+                                                            target: focused_pane,
+                                                        });
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        ui.add_space(4.0);
+
+                                        // Row 2: Hotkey binding pill + expandable steps summary
+                                        ui.horizontal(|ui| {
+                                            let sc_label = if is_capturing_this {
+                                                "Press keys...".to_string()
+                                            } else if let Some(sc) = &m.shortcut {
+                                                sc.display_label()
+                                            } else {
+                                                "Bind Key".to_string()
+                                            };
+                                            let (bg, hover, border, fg) = if is_capturing_this {
+                                                (ACCENT_BLUE, ACCENT_BLUE_HOVER, None, Color32::WHITE)
+                                            } else if m.shortcut.is_some() {
+                                                (
+                                                    ACCENT_BLUE_SOFT,
+                                                    Color32::from_rgb(191, 219, 254),
+                                                    Some(ACCENT_BLUE),
+                                                    ACCENT_BLUE,
+                                                )
+                                            } else {
+                                                (
+                                                    Color32::from_rgb(248, 250, 252),
+                                                    Color32::from_rgb(238, 242, 248),
+                                                    Some(PANE_BORDER_UNFOCUSED),
+                                                    TEXT_SECONDARY,
+                                                )
+                                            };
+                                            if centered_action_button(
+                                                ui,
+                                                &sc_label,
+                                                bg,
+                                                hover,
+                                                border,
+                                                fg,
+                                                68.0,
+                                            )
+                                            .on_hover_text(
+                                                "Click to bind a shortcut (F1-F12, Alt/Opt+Key, Cmd+Key, or Ctrl+Shift+Key)",
+                                            )
+                                            .clicked()
+                                            {
+                                                if is_capturing_this {
+                                                    self.capturing_shortcut = None;
+                                                } else {
+                                                    self.capturing_shortcut =
+                                                        Some(ShortcutCaptureTarget::Saved(id));
+                                                    self.macro_feedback = None;
+                                                }
+                                            }
+                                            if m.shortcut.is_some()
+                                                && icon_button(
+                                                    ui,
+                                                    IconKind::ClosePane,
+                                                    "Clear hotkey binding",
+                                                    true,
+                                                )
+                                                .clicked()
+                                            {
+                                                to_clear_shortcut = Some(id);
+                                            }
+
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    let summary = format!(
+                                                        "{} {} · {:.1}s",
+                                                        if is_expanded { "v" } else { ">" },
+                                                        format!("{} steps", m.steps.len()),
+                                                        m.total_delay_ms() as f64 / 1000.0
+                                                    );
+                                                    if ui
+                                                        .add(
+                                                            egui::Button::new(
+                                                                RichText::new(summary)
+                                                                    .size(11.0)
+                                                                    .color(TEXT_MUTED),
+                                                            )
+                                                            .frame(false),
+                                                        )
+                                                        .on_hover_text("Toggle steps & timing gaps")
+                                                        .clicked()
+                                                    {
+                                                        if is_expanded {
+                                                            self.expanded_macros.remove(&id);
+                                                        } else {
+                                                            self.expanded_macros.insert(id);
+                                                        }
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        // Expanded step list with editable inter-command delays
+                                        if is_expanded {
+                                            ui.add_space(4.0);
+                                            ui.separator();
+                                            ui.add_space(3.0);
+                                            for (idx, step) in m.steps.iter().enumerate() {
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(format!("#{}", idx + 1))
+                                                            .monospace()
+                                                            .size(10.5)
+                                                            .color(TEXT_MUTED),
+                                                    );
+                                                    let mut delay = step.delay_ms;
+                                                    let dv = ui.add(
+                                                        egui::DragValue::new(&mut delay)
+                                                            .range(0..=60_000)
+                                                            .speed(10)
+                                                            .suffix(" ms"),
+                                                    );
+                                                    if dv.has_focus() {
+                                                        any_text_focused = true;
+                                                    }
+                                                    if dv.changed() {
+                                                        delay_updates.push((id, idx, delay));
+                                                    }
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(&step.display)
+                                                                .monospace()
+                                                                .size(11.0)
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            }
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                            }
+                        });
+
+                    if let Some((rid, new_name)) = commit_rename {
+                        match self.macro_store.rename_macro(rid, &new_name) {
+                            Ok(()) => {
+                                self.editing_macro_name = None;
+                                self.macro_feedback = None;
+                            }
+                            Err(err) => {
+                                self.macro_feedback = Some((err, true));
+                            }
+                        }
+                    } else if cancel_rename {
+                        self.editing_macro_name = None;
+                    }
+                    if let Some(cid) = to_clear_shortcut {
+                        let _ = self.macro_store.set_shortcut(cid, None);
+                    }
+                    for (mid, sidx, delay) in delay_updates {
+                        self.macro_store.update_step_delay(mid, sidx, delay);
+                    }
+                    if let Some(did) = to_delete {
+                        self.macro_store.delete_macro(did);
+                        self.expanded_macros.remove(&did);
+                        if self.capturing_shortcut == Some(ShortcutCaptureTarget::Saved(did)) {
+                            self.capturing_shortcut = None;
+                        }
+                        self.playbacks.retain(|_, pb| pb.macro_id() != did);
+                    }
+                }
+            });
+
+        self.macro_panel_text_focused = any_text_focused;
+    }
 }
 
 impl eframe::App for SerialConsoleApp {
@@ -830,6 +1818,11 @@ impl eframe::App for SerialConsoleApp {
             pane.poll_serial_events();
         }
 
+        self.tick_macro_playbacks(ctx);
+
+        // Handle interactive shortcut binding capture before any terminal or global shortcuts.
+        let capturing_hotkey = self.handle_shortcut_capture(ctx);
+
         // Ensure clicking non-text buttons never traps Tab/Arrow focus away from the active terminal.
         let focused_canvas = terminal_canvas_id(self.focused_pane);
         let baud_edit_ids: Vec<Id> = self
@@ -837,10 +1830,17 @@ impl eframe::App for SerialConsoleApp {
             .keys()
             .map(|&pid| Id::new(("baud_edit", pid)))
             .collect();
+        let macro_text_ids = [Id::new("macro_draft_name"), Id::new("macro_rename_input")];
         let mut need_focus_repaint = false;
         ctx.memory_mut(|m| {
-            let focused_is_baud = m.focused().is_some_and(|id| baud_edit_ids.contains(&id));
-            if !m.any_popup_open() && !focused_is_baud {
+            let focused_is_text = m.focused().is_some_and(|id| {
+                baud_edit_ids.contains(&id) || macro_text_ids.contains(&id)
+            });
+            if !capturing_hotkey
+                && !self.macro_panel_text_focused
+                && !m.any_popup_open()
+                && !focused_is_text
+            {
                 if m.focused() != Some(focused_canvas) {
                     m.request_focus(focused_canvas);
                     need_focus_repaint = true;
@@ -853,8 +1853,11 @@ impl eframe::App for SerialConsoleApp {
         }
 
         let mut actions = Vec::new();
-        self.handle_global_shortcuts(ctx, &mut actions);
+        if !capturing_hotkey {
+            self.handle_global_shortcuts(ctx, &mut actions);
+        }
         self.render_top_toolbar(ctx, &mut actions);
+        self.render_macro_panel(ctx, &mut actions);
 
         let occupied_ports: Vec<(PaneId, String)> = self
             .panes
@@ -871,6 +1874,7 @@ impl eframe::App for SerialConsoleApp {
         let total_panes = self.panes.len();
         let focused_pane = self.focused_pane;
         let font_size = self.font_size;
+        let suppress_terminal_keys = capturing_hotkey || self.macro_panel_text_focused;
 
         egui::CentralPanel::default()
             .frame(Frame::new().fill(APP_CANVAS_BG).inner_margin(Margin::same(8)))
@@ -882,11 +1886,13 @@ impl eframe::App for SerialConsoleApp {
                     bounds,
                     ui,
                     &mut self.panes,
+                    &mut self.macro_recorder,
                     &self.available_ports,
                     &occupied_ports,
                     focused_pane,
                     total_panes,
                     font_size,
+                    suppress_terminal_keys,
                     &mut actions,
                 );
             });
@@ -900,11 +1906,13 @@ fn render_pane(
     ui: &mut egui::Ui,
     bounds: Rect,
     pane: &mut TerminalPane,
+    macro_recorder: &mut Option<MacroRecorder>,
     available_ports: &[AvailablePort],
     occupied_ports: &[(PaneId, String)],
     is_focused: bool,
     can_close: bool,
     font_size: f32,
+    suppress_terminal_keys: bool,
     actions: &mut Vec<PendingAction>,
 ) {
     let header_height = 38.0;
@@ -1490,7 +2498,7 @@ fn render_pane(
             &mut canvas_ui,
             pane.id,
             &mut pane.terminal,
-            is_focused,
+            is_focused && !suppress_terminal_keys,
             is_connected,
             is_recording,
             can_close,
@@ -1503,6 +2511,13 @@ fn render_pane(
             actions.push(PendingAction::Focus(pane.id));
         }
         if !out.tx_bytes.is_empty() || !out.local_echo_bytes.is_empty() {
+            if !out.tx_bytes.is_empty() {
+                if let Some(rec) = macro_recorder.as_mut() {
+                    if rec.target_pane() == pane.id {
+                        rec.record_tx(&out.tx_bytes);
+                    }
+                }
+            }
             pane.send_bytes(out.tx_bytes, out.local_echo_bytes);
         }
         if let Some(copy_text) = out.copy_text {

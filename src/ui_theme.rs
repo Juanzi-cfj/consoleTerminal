@@ -140,6 +140,11 @@ pub enum IconKind {
     Clear,
     RecordLog,
     SaveLog,
+    Macro,
+    Play,
+    Stop,
+    Edit,
+    Trash,
     Help,
 }
 
@@ -292,6 +297,57 @@ pub fn paint_icon(painter: &egui::Painter, rect: Rect, icon: IconKind, color: Co
                 ],
                 stroke,
             );
+        }
+        IconKind::Macro => {
+            // Crisp lightning bolt icon
+            let p1 = Pos2::new(c.x + r * 0.15, c.y - r * 0.92);
+            let p2 = Pos2::new(c.x - r * 0.65, c.y + r * 0.08);
+            let p3 = Pos2::new(c.x + r * 0.05, c.y + r * 0.08);
+            let p4 = Pos2::new(c.x - r * 0.15, c.y + r * 0.92);
+            let p5 = Pos2::new(c.x + r * 0.65, c.y - r * 0.08);
+            let p6 = Pos2::new(c.x - r * 0.05, c.y - r * 0.08);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
+            painter.line_segment([p3, p4], stroke);
+            painter.line_segment([p4, p5], stroke);
+            painter.line_segment([p5, p6], stroke);
+            painter.line_segment([p6, p1], stroke);
+        }
+        IconKind::Play => {
+            let pts = vec![
+                Pos2::new(c.x - r * 0.45, c.y - r * 0.72),
+                Pos2::new(c.x + r * 0.72, c.y),
+                Pos2::new(c.x - r * 0.45, c.y + r * 0.72),
+            ];
+            painter.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
+        }
+        IconKind::Stop => {
+            let sq = Rect::from_center_size(c, Vec2::splat(r * 1.25));
+            painter.rect_filled(sq, CornerRadius::same(2), color);
+        }
+        IconKind::Edit => {
+            let p1 = Pos2::new(c.x - r * 0.68, c.y + r * 0.68);
+            let p2 = Pos2::new(c.x + r * 0.52, c.y - r * 0.52);
+            let p3 = Pos2::new(c.x + r * 0.75, c.y - r * 0.28);
+            let p4 = Pos2::new(c.x - r * 0.45, c.y + r * 0.75);
+            painter.line_segment([p1, p2], stroke);
+            painter.line_segment([p2, p3], stroke);
+            painter.line_segment([p3, p4], stroke);
+            painter.line_segment([p4, p1], stroke);
+        }
+        IconKind::Trash => {
+            let top = c.y - r * 0.55;
+            let bot = c.y + r * 0.78;
+            painter.line_segment([Pos2::new(c.x - r * 0.75, top), Pos2::new(c.x + r * 0.75, top)], stroke);
+            painter.line_segment(
+                [Pos2::new(c.x - r * 0.28, top - r * 0.28), Pos2::new(c.x + r * 0.28, top - r * 0.28)],
+                stroke,
+            );
+            let body = Rect::from_min_max(
+                Pos2::new(c.x - r * 0.55, top),
+                Pos2::new(c.x + r * 0.55, bot),
+            );
+            painter.rect_stroke(body, CornerRadius::same(1), stroke, StrokeKind::Inside);
         }
         IconKind::Help => {
             painter.circle_stroke(c, r * 0.92, stroke);

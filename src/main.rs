@@ -2,6 +2,7 @@
 
 mod app;
 mod log_manager;
+mod macro_manager;
 mod serial_session;
 mod split_tree;
 mod terminal;
